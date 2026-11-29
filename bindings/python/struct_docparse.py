@@ -160,12 +160,14 @@ class DocParser:
     #                   (0.4.0~) 사전이면 호출 옵션 ocr 그대로 — 예: {"force_when": "missing_digits"},
     #                   {"force_pages": [9, 12], "force_mode": "replace"}
     # -in: chunk      = (0.3.0~) True 면 청크도 — 결과에 chunk_version · chunking · chunks 가 붙는다.
-    #                   사전이면 이번 호출만 덮어쓸 청킹 옵션(예: {"tokens": 256}). None 이면 청킹 안 함
+    #                   사전이면 이번 호출만 덮어쓸 청킹 옵션(예: {"tokens": 256}, {"format": "md"}). None 이면 청킹 안 함
+    # -in: markdown   = (0.5.0~) True 면 결과에 문서 전체 MD 글 "markdown" 이 붙는다
     #
     # -out: 결과 사전
-    # -out: error = 실패면 DocParseError (0.2.x DLL 에 chunk 를 주면, 0.3.x DLL 에 ocr 사전의 force_* 를 주면 -1 모르는 옵션)
+    # -out: error = 실패면 DocParseError (0.2.x DLL 에 chunk 를 주면, 0.3.x DLL 에 ocr 사전의 force_* 를 주면,
+    #               0.4.x DLL 에 markdown · chunk.format 을 주면 -1 모르는 옵션)
     #------------------------------------------------------------------
-    def parse(self, path, title=None, keep_pages=None, ocr=None, chunk=None):
+    def parse(self, path, title=None, keep_pages=None, ocr=None, chunk=None, markdown=None):
         opts = {}
         if title is not None:
             opts["title"] = title
@@ -179,6 +181,9 @@ class DocParser:
         # 청킹 — True/False 는 그대로, 사전은 켜고 덮어쓰기
         if chunk is not None:
             opts["chunk"] = chunk if isinstance(chunk, (bool, dict)) else bool(chunk)
+        # 문서 MD 글 — 켤 때만 키를 넣는다(0.4.x 이하 DLL 과도 그대로 쓰이게)
+        if markdown:
+            opts["markdown"] = True
         p = ctypes.c_void_p()
         return self._take(self.dll.sdp_parse(self.h, _enc(path), _enc(json.dumps(opts)), ctypes.byref(p)), p)
 

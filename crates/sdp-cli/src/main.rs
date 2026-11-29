@@ -8,8 +8,11 @@
 //     ocr     <목록.txt|파일> [옵션]        남은 쪽을 OCR 해 캐시에 채운다
 //     ocrfile <파일|폴더> [--pages 1,3-5] [--out <json>] [--all-rows]   캐시 없이 OCR 시험(화면에는 쪽마다 앞 5줄, --all-rows 면 전부)
 //     chunk   <목록.txt> <폴더> [청킹 옵션]  목록의 문서마다 <폴더>/<이름>.chunks.json (SimpleRAG extract --dump 의 청크 JSON 과 같은 모양)
+//     md      <파일> [--out <파일.md>]       문서 MD 글을 화면(또는 --out)에 (0.5.0~ 호출 옵션 markdown)
 //   청킹 옵션(0.3.0~): --chunk (parse · dump 결과에 chunks 도)  --tokenizer <tokenizer.json> (없으면 SDP_TOKENIZER 환경변수)
 //         --chars (글자 수로 잼)  --chunk-tokens N  --chunk-mode structured|fixed  --table-whole N  --overflow X  --sentence-split
+//         --chunk-format text|md (청크 글 모양, 0.5.0~)
+//   MD 옵션(0.5.0~): --md (parse 결과 JSON 에 markdown 도)
 //   옵션: --mode inline|deferred  --no-ocr  --layout | --no-layout  --cache <폴더>  --ocr-dir <폴더>  --out <파일>  --threads N  --max-pages N (문서 하나에서 OCR 할 최대 쪽 수 — 기본 100)
 //         --no-arena (OCR 아레나 끔)  --page-cap a4|none (큰 쪽 · 그림 상한)  --image-cap (그림 파일에도 상한 — 기본 끔)
 //         --no-page-up (작은 쪽 확대 끔)  --no-orient (쪽 방향 보정 끔)  --orient-flip (뒤집힘(180°) 확인 켬 — 기본 끔)
@@ -46,6 +49,8 @@ use struct_docparse as ffi;
 // -필드: tokenizer       = tokenizer.json 경로(--tokenizer, 없으면 SDP_TOKENIZER)
 // -필드: chars           = 글자 수로 잰다(--chars)
 // -필드: chunk_tokens · chunk_mode · table_whole · overflow · sentence_split = 청킹 크기 옵션(주지 않으면 라이브러리 기본값)
+// -필드: chunk_format    = 청크 글 모양 text | md(--chunk-format, 주지 않으면 라이브러리 기본값 text)
+// -필드: md              = parse 결과에 문서 MD 글도 붙인다(--md)
 //------------------------------------------------------------------
 #[derive(Default, Clone)]
 struct Cli {
@@ -75,6 +80,8 @@ struct Cli {
     table_whole: Option<u64>,
     overflow: Option<f64>,
     sentence_split: bool,
+    chunk_format: Option<String>,
+    md: bool,
 }
 
 //------------------------------------------------------------------
@@ -118,6 +125,8 @@ fn parse_cli(v: Vec<String>) -> Cli {
             "--table-whole" => c.table_whole = Some(val("--table-whole").parse().unwrap_or_else(|_| die("--table-whole 은 정수"))),
             "--overflow" => c.overflow = Some(val("--overflow").parse().unwrap_or_else(|_| die("--overflow 는 수"))),
             "--sentence-split" => c.sentence_split = true,
+            "--chunk-format" => c.chunk_format = Some(val("--chunk-format")),
+            "--md" => c.md = true,
             _ => c.args.push(a),
         }
     }
@@ -211,6 +220,9 @@ fn open(c: &Cli) -> *mut ffi::SdpHandle {
     if c.sentence_split {
         ch.insert("sentence_split".into(), json!(true));
     }
+    if let Some(f) = &c.chunk_format {
+        ch.insert("format".into(), json!(f));
+    }
     if !ch.is_empty() {
         all["chunk"] = Value::Object(ch);
     }
@@ -247,13 +259,20 @@ fn take(rc: i32, p: *mut c_char) -> Result<Value, (i32, String)> {
 
 // 문서 하나 파싱
 fn parse_one(h: *mut ffi::SdpHandle, path: &str) -> Result<Value, (i32, String)> {
-    parse_with(h, path, false)
+    parse_with(h, path, false, false)
 }
 
-// 문서 하나 파싱 — chunk 면 호출 옵션 {"chunk":true} 로 청크까지
-fn parse_with(h: *mut ffi::SdpHandle, path: &str, chunk: bool) -> Result<Value, (i32, String)> {
+// 문서 하나 파싱 — chunk 면 호출 옵션 {"chunk":true} 로 청크까지, markdown 이면 {"markdown":true} 로 문서 MD 도
+fn parse_with(h: *mut ffi::SdpHandle, path: &str, chunk: bool, markdown: bool) -> Result<Value, (i32, String)> {
     let p = CString::new(path).unwrap();
-    let call = chunk.then(|| CString::new(r#"{"chunk":true}"#).unwrap());
+    let mut call = serde_json::Map::new();
+    if chunk {
+        call.insert("chunk".into(), json!(true));
+    }
+    if markdown {
+        call.insert("markdown".into(), json!(true));
+    }
+    let call = (!call.is_empty()).then(|| CString::new(Value::Object(call).to_string()).unwrap());
     let mut out: *mut c_char = std::ptr::null_mut();
     let rc = unsafe { ffi::sdp_parse(h, p.as_ptr(), call.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()), &mut out) };
     take(rc, out)
@@ -280,7 +299,7 @@ fn cmd_chunk(c: &Cli) -> i32 {
     let t_all = std::time::Instant::now();
     for (i, p) in paths.iter().enumerate() {
         let t0 = std::time::Instant::now();
-        match parse_with(h, p, true) {
+        match parse_with(h, p, true, false) {
             Ok(v) => {
                 let chunks = v["chunks"].clone();
                 let n = chunks.as_array().map_or(0, |a| a.len());
@@ -354,7 +373,7 @@ fn cmd_dump(c: &Cli) -> i32 {
         std::fs::create_dir_all(&d).ok();
         let t0 = std::time::Instant::now();
         // --chunk 면 블록 JSON 에 청크도 함께
-        let r = parse_with(h, p, c.chunk);
+        let r = parse_with(h, p, c.chunk, false);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         match r {
             Ok(v) => {
@@ -567,7 +586,7 @@ fn cmd_parse(c: &Cli) -> i32 {
         None => {
             let h = open(c);
             // --chunk 면 청크도 함께
-            let r = parse_with(h, &path, c.chunk);
+            let r = parse_with(h, &path, c.chunk, c.md);
             unsafe { ffi::sdp_close(h) };
             r
         }
@@ -639,11 +658,42 @@ fn parse_pages(c: &Cli, path: &str, sel: &str) -> Result<Value, (i32, String)> {
     r
 }
 
+//------------------------------------------------------------------
+// md — 문서 하나의 MD 글 (0.5.0~ 호출 옵션 markdown — MD출력 설계서 4.3)
+//
+// -in: c.args = [파일] / c.out = 결과 .md 파일(없으면 화면)
+//
+// -out: 종료 코드 0
+// -out: error = 파싱 실패면 그 코드(양수)
+//------------------------------------------------------------------
+fn cmd_md(c: &Cli) -> i32 {
+    let Some(path) = c.args.first().cloned() else { die("사용법: sdp md <파일> [--out <파일.md>] [옵션]") };
+    let h = open(c);
+    let r = parse_with(h, &path, false, true);
+    unsafe { ffi::sdp_close(h) };
+    match r {
+        Ok(v) => {
+            let s = v["markdown"].as_str().unwrap_or("").to_string();
+            match &c.out {
+                Some(o) => {
+                    std::fs::write(o, s).ok();
+                }
+                None => println!("{}", s),
+            }
+            0
+        }
+        Err((rc, e)) => {
+            eprintln!("실패({}): {}", rc, e);
+            rc.abs()
+        }
+    }
+}
+
 // 진입점 — 첫 인자로 명령을 고른다
 fn main() {
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() {
-        die("사용법: sdp <parse|dump|chunk|compare|ocr|ocrfile|version> ...");
+        die("사용법: sdp <parse|dump|chunk|md|compare|ocr|ocrfile|version> ...");
     }
     let cmd = argv.remove(0);
     let c = parse_cli(argv);
@@ -651,6 +701,7 @@ fn main() {
         "parse" => cmd_parse(&c),
         "dump" => cmd_dump(&c),
         "chunk" => cmd_chunk(&c),
+        "md" => cmd_md(&c),
         "compare" => cmd_compare(&c),
         "ocr" => cmd_ocr(&c),
         "ocrfile" => cmd_ocrfile(&c),

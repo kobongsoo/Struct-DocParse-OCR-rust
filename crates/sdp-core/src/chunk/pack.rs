@@ -50,7 +50,9 @@ pub fn split_blocks(doc: &mut Document, m: &dyn Measure, o: &ChunkOpts, title: O
         return finish_short(out, m, o);
     }
     let mut out: Vec<ChunkMeta> = vec![];
-    let mut pf = PageFinder::new(o.prefix);
+    // md(0.5.0~)면 단위 글과 쪽 찾기의 절 글을 같은 MD 렌더러로 만든다
+    let md = o.is_md();
+    let mut pf = PageFinder::new(o.prefix, md);
     let mut buf: Vec<String> = vec![];
     let mut buf_n = 0;
     let mut buf_secs: Vec<Section> = vec![];
@@ -60,7 +62,7 @@ pub fn split_blocks(doc: &mut Document, m: &dyn Measure, o: &ChunkOpts, title: O
     let keep = |t: &str| m.tlen(t) <= whole_max;
     let keep_whole: Option<&dyn Fn(&str) -> bool> = if whole_max != 0 { Some(&keep) } else { None };
     for sec in build_sections(doc) {
-        let units = section_units(&sec, keep_whole);
+        let units = section_units(&sec, keep_whole, md);
         if units.is_empty() {
             continue;
         }
@@ -97,7 +99,7 @@ pub fn split_blocks(doc: &mut Document, m: &dyn Measure, o: &ChunkOpts, title: O
             buf_secs.clear();
         }
         buf_n = 0;
-        let lead_lines: Vec<String> = tail.iter().map(|(_, s)| section_units(s, None)[0].0.clone()).collect();
+        let lead_lines: Vec<String> = tail.iter().map(|(_, s)| section_units(s, None, md)[0].0.clone()).collect();
         let lead = if lead_lines.is_empty() { None } else { Some(lead_lines.join("\n")) };
         // 접두 길이만큼 예산을 줄인다(최소 min_tokens)
         let budget = std::cmp::max(o.min_tokens, size.saturating_sub(m.tlen(&prefix)));
@@ -222,7 +224,8 @@ fn has_heading(sec: &Section) -> bool {
 
 // 제목만 든 절인가 — 제목 바로 뒤에 하위 제목이 와서 본문 단위가 하나도 없는 절
 fn heading_only(sec: &Section) -> bool {
-    has_heading(sec) && section_units(sec, None).len() == 1
+    // 단위 수는 text · md 가 같다(md 는 글만 다르다)
+    has_heading(sec) && section_units(sec, None, false).len() == 1
 }
 
 // 상위 절인가 — 위 절 경로가 아래 절 경로의 앞부분이고 아래 절이 더 깊다
@@ -270,6 +273,8 @@ fn chunk_meta(text: String, secs: &[Section], pf: &mut PageFinder) -> ChunkMeta 
 //   제목 줄만 든 조각은 끊지 않는다 — 지금 조각에 절 제목(과 넘겨받은 상위 제목, 그 뒤의 표 머리글)만
 //   들었으면 '머리 상태'로 보고 다음 단위가 예산을 넘겨도 함께 담는다. 다음 단위가 혼자 예산을 넘어
 //   쪼개질 때는 머리 줄을 그 첫 조각 맨 앞에 붙인다(Python chunk._pack_units 와 같다).
+//   chunk_version 2~: 표 머리글이 조각의 첫 단위면 그것도 '머리 상태'로 본다 — 머리글 + 첫 행이 예산을 넘을 때
+//   머리글만 든 청크가 나오던 것을 막는다(MD출력 설계서 부록 B 발견 2).
 //
 // -in: units   = 절 단위(글, 머리글, 통째 표인가)
 // -in: m       = 길이 재기
@@ -414,8 +419,9 @@ fn pack_units(units: &[Unit], m: &dyn Measure, o: &ChunkOpts, budget: usize, ove
         } else {
             None
         };
-        // 머리 상태가 이어지는 경우: 절 제목(첫 단위)이거나, 머리 상태에 표 머리글 단위가 더해질 때
-        head_only = (head && i == 0) || (was_head_only && is_hdr_unit);
+        // 머리 상태가 이어지는 경우: 절 제목(첫 단위)이거나, 머리 상태에 표 머리글 단위가 더해질 때,
+        // 또는 표 머리글이 조각의 첫 단위일 때(chunk_version 2~) — 머리글 + 첫 행이 예산을 넘어도 머리글만 든 청크를 내지 않는다
+        head_only = (head && i == 0) || (was_head_only && is_hdr_unit) || (is_hdr_unit && cur.len() == 1);
     }
     // 끝에 넘겨받은 줄만 남았으면 내지 않는다
     if carried_only {

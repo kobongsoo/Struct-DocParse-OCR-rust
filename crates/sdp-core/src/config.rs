@@ -12,7 +12,8 @@ use std::sync::{Arc, RwLock};
 // 추출 결과가 바뀌는 코드 변경마다 올린다 — 호스트는 이 값으로 재인덱싱을 판정한다(SimpleRAG BLOCKS_VERSION)
 // 6 = OCR 구조 분석(ocr.layout) 기본 켬 — 스캔 문서 블록이 바뀐다(2026-11-17)
 // 7 = 본문 밖 글(extra_text) 기본 켬 — PDF 글상자 · 서식 칸 · docx 메모 · SmartArt 블록이 더해진다(2026-11-18)
-pub const BLOCKS_VERSION: i64 = 7;
+// 8 (0.5.0) = docx 목록 스타일("List Bullet" · "List Number n")만 쓴 문단을 list_item 으로
+pub const BLOCKS_VERSION: i64 = 8;
 
 //------------------------------------------------------------------
 // 옵션 한 벌

@@ -21,6 +21,8 @@ static HEADING_NAME: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^(?:heading|제
 static TITLE_NAME: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^(?:title|제목)$").unwrap());
 static TOC_NAME: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^(?:toc|목차)\s*\d*$|^toc heading$").unwrap());
 static CAPTION_NAME: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^(?:caption|캡션)$").unwrap());
+// 목록 스타일 — "List Bullet" · "List Number 2" (numPr 없이 스타일만으로 목록인 문단, blocks 8~). "List Paragraph" 는 뺀다(들여 쓴 문단에도 쓰인다)
+static LIST_NAME: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^list\s*(?:bullet|number)\s*(\d)?$").unwrap());
 
 //------------------------------------------------------------------
 // 문단 안 런 글자 모으기 — 중첩 문단·mc:Fallback 은 건너뛴다, 줄바꿈 런은 "\n"
@@ -125,6 +127,10 @@ impl Styles {
             }
             if TITLE_NAME.is_match(name) {
                 return (Some("heading"), 1);
+            }
+            // 목록 스타일 — 끝 숫자가 깊이(없으면 1)
+            if let Some(m) = LIST_NAME.captures(name) {
+                return (Some("list"), m.get(1).and_then(|d| d.as_str().parse::<i64>().ok()).unwrap_or(1).max(1));
             }
             if let Some(l) = lvl {
                 if *l < 9 {
@@ -351,6 +357,9 @@ fn paragraph(p: &Node, styles: &Styles, out: &mut Vec<Block>, in_toc: bool) {
             let ilvl = attr(child(numpr, "ilvl"), "val");
             let lv = ilvl.filter(|v| isdigit(v)).and_then(|v| v.parse::<i64>().ok()).map(|v| v + 1).unwrap_or(1);
             out.push(Block::new(B::LIST_ITEM, text).lv(lv));
+        } else if kind == Some("list") {
+            // numPr 없이 목록 스타일만 쓴 문단(python-docx 등이 만든 문서) — 깊이는 스타일 이름 끝 숫자
+            out.push(Block::new(B::LIST_ITEM, text).lv(level));
         } else {
             out.push(Block::new(B::PARAGRAPH, text));
         }
@@ -439,4 +448,17 @@ fn cell_text(tc: &Node) -> String {
         }
     }
     lines.into_iter().filter(|s| !pyutil::strip(s).is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    // numPr 없이 "List Bullet" 스타일만 쓴 문단도 목록 (blocks 8)
+    fn list_style_paragraphs() {
+        let path = format!("{}/../../tests/samples/보고서_예시.docx", env!("CARGO_MANIFEST_DIR"));
+        let d = super::extract(&path, "보고서_예시").unwrap();
+        let items: Vec<(&str, i64)> = d.blocks.iter().filter(|b| b.kind == crate::docmodel::blocks::LIST_ITEM)
+            .map(|b| (b.text.as_str(), b.level)).collect();
+        assert_eq!(items, vec![("첫째 목록 항목", 1), ("둘째 목록 항목", 1), ("셋째 목록 항목", 1)]);
+    }
 }

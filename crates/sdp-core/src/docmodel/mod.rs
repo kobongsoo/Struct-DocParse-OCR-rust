@@ -10,6 +10,7 @@ pub mod blocks;
 pub mod doc_bin;
 pub mod docx;
 pub mod html_md;
+pub mod markdown;
 pub mod hwpx;
 pub mod ooxml;
 pub mod pdf;

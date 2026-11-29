@@ -154,7 +154,7 @@ sdp_set_option(h, "chunk.tokens", "256");                                   /* �
 
 ```json
 {
-  "chunk_version": 1,
+  "chunk_version": 2,
   "chunking": {"unit": "tokens", "mode": "structured", "tokens": 128, "...": "..."},
   "chunks": [
     {"no": 0, "tokens": 121, "section_id": 0, "path": ["제1장 총칙"], "source": "parser",
@@ -511,6 +511,48 @@ print(doc["ocr"]["forced"])        # {"pages": [...], "mode": "fill", "fixed": 1
 - `replace`는 띄어쓰기 빠진 OCR 글이 그대로 들어가므로 숫자만 문제인 PDF는 `fill`을 쓴다.
 - OCR은 쪽마다 수 초 — 쪽을 알면 `force_pages`로 좁히고, `ocr.cache_dir`를 주면 다음에 다시 쓴다.
 
+### 마크다운(MD)으로 받기 (0.5.0~)
+
+> 설계: `plan/MD출력_설계서_20261129.md`. 0.4.x 라이브러리에 아래 옵션을 넘기면 `-1`(모르는 옵션)이다.
+
+블록(제목 · 목록 · 표 …)을 MD 글로 쓰는 렌더러 하나를 두 곳에서 쓴다. **둘 다 기본 꺼짐**이고, 켜지 않으면 0.4.x와 글자 하나까지 같다.
+
+| | 켜는 법 | 결과 |
+|---|---|---|
+| **문서 MD** | 호출 옵션 `"markdown": true` | 결과에 `"markdown": "<문서 전체 MD>"` |
+| **MD 청크** | 청킹 옵션 `"format": "md"` (열 때 · 호출마다 · `sdp_chunk` · `sdp_set_option("chunk.format", "\"md\"")`) | 청크 `text`가 MD. 결과 `chunking`에 `"format": "md"` |
+
+```python
+doc = p.parse("보고서.docx", markdown=True)                    # doc["markdown"]
+doc = p.parse("보고서.docx", chunk={"format": "md"})            # 청크 text 가 MD
+```
+
+| 블록 | MD |
+|---|---|
+| heading (level n) | `#`×n (7~9는 `######`) |
+| list_item (level n) | 들여쓰기 2×(n−1) + `- ` (글머리표 `•` 등은 떼고, `1.` `2)`로 시작하면 그 번호를 그대로). 깊이 5 이상은 4 |
+| table | `\| 머리 \|` + `\|---\|` + 값 행. 머리글 2행 이상은 열마다 ` / `로 이음, 머리글 0행(첫 행이 머리글처럼 보이지 않는 표 — PDF 표에 많다)은 빈 머리글 |
+| note | `> ` |
+| code | ```` ``` ```` 울타리 |
+| paragraph · caption | 그대로(줄 머리 `#`만 `\#`) |
+| header · footer · page_number · toc | 내지 않음(청크와 같다) |
+
+- **자르는 기준은 MD 글이 아니라 블록이다.** 그래서 큰 표를 쪼개도 조각마다 MD 머리글 + 구분 줄이 다시 붙고, 쪽(`page`)도 찾는다. MD 글을 `#`로 잘라 쓰면 둘째 조각부터 머리글 · 쪽을 잃는다.
+- MD 청크의 크기(`tokens`)는 MD 글로 잰다 — `#` · `- ` · `|---|`만큼 본문이 조금 덜 들어간다. `hash`도 text 판과 다르다.
+- **권하는 쓰임**: 임베딩 · 검색용은 기본 `text`(기호는 검색을 거의 돕지 않고 토큰만 쓴다), LLM에 보여 줄 글이 필요하면 `md`. 둘 다 필요하면 `sdp_chunk`로 한 번 더 자른다(파싱 없이 빠르다).
+- 폴백 평문(legacy — hwp · ppt · xls · txt …)은 블록이 없어 `markdown` = `raw_text` 그대로, 청크도 평문 그대로다.
+- PDF 제목은 글자 크기로 **추론**한 것이라 `#` 수준이 틀릴 수 있다. 굵게 · 링크 · 그림은 블록에 없어 MD에도 없다. 자동 번호 목록(docx 1. 가.)은 문서 글에 번호가 없어 `- `로 나온다.
+- CLI: `sdp md <파일> [--out x.md]` · `sdp parse <파일> --md` · `--chunk-format md`.
+
+**0.5.0에서 함께 바뀐 것 — 저장한 결과 · 색인은 다시 만든다**
+
+| 값 | 바뀜 | 까닭 |
+|---|---|---|
+| `blocks_version` | 7 → 8 | docx에서 번호 매기기(`numPr`) 없이 `List Bullet` · `List Number` 스타일만 쓴 문단이 `paragraph` → `list_item`(level = 스타일 끝 숫자). text 청크 글은 그대로 |
+| `chunk_version` | 1 → 2 | 표 머리글 + 첫 행이 청크 크기를 넘을 때 **머리글만 든 청크**가 나오던 것을 없앴다(text · md 모두). 머리글은 첫 행과 함께 담긴다. 다른 청크는 그대로 |
+
+SimpleRAG처럼 두 값으로 재색인을 정하는 호스트는 0.5.0으로 올리면 색인을 다시 만든다.
+
 ## 4. 언어별 핵심 사용법
 
 ### Python
@@ -602,7 +644,7 @@ PHP 7.4+ FFI 확장이 필요하다(`extension=ffi`, FPM에서는 `ffi.enable=tr
 | `sdp_set_option(h, key, value)` | 실행 중 옵션 변경 |
 | `sdp_get_status(h, &out)` | OCR 상태 · 이유 · 모델 위치 · pdfium 적재 여부 |
 | `sdp_supports(h, path)` | 1 블록 / 2 평문 / 0 미지원 (확장자 기준) |
-| `sdp_parse(h, path, call_opts, &out)` | 문서 파싱 → 결과 JSON (호출 옵션 `chunk`로 청크도 — 0.3.0~) |
+| `sdp_parse(h, path, call_opts, &out)` | 문서 파싱 → 결과 JSON (호출 옵션 `chunk`로 청크도 — 0.3.0~, `markdown`으로 문서 MD도 — 0.5.0~) |
 | `sdp_chunk(h, doc_json, chunk_opts, &out)` | 0.3.0~ 저장한 파싱 결과를 다시 청킹 |
 | `sdp_extract_text(h, path, fix_tables, &out)` | 블록 없이 평문만 |
 | `sdp_ocr_pages(...)` | 쪽 OCR → 캐시 (deferred 방식) |

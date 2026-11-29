@@ -25,7 +25,8 @@ use crate::docmodel::blocks::Document;
 pub use tok::{CharMeasure, HfTok, Measure};
 
 // 청크 결과가 바뀌는 코드 변경마다 올린다 — 호스트는 blocks_version 과 함께 이 값으로 다시 자를지 정한다
-pub const CHUNK_VERSION: i64 = 1;
+// 2 (0.5.0) = 표 머리글 + 첫 행이 예산을 넘을 때 머리글만 든 청크를 내지 않는다
+pub const CHUNK_VERSION: i64 = 2;
 
 //------------------------------------------------------------------
 // 청킹 옵션 한 벌 (SimpleRAG config.yaml chunk.* 와 같은 이름 · 같은 기본값)
@@ -50,6 +51,8 @@ pub const CHUNK_VERSION: i64 = 1;
 // -필드: carry_short_line_chars   = 크기 때문에 끊을 때 직전 줄이 이 글자 수 미만이면 다음 청크 앞에도(3.3, 0 = 끔)
 // -필드: sentence_endings         = sentence_split 의 문장 끝 — "basic"(. ! ? 。) | "ko"(+ 다 · 요 · 음 · 함, 3.4)
 // -필드: title_clean              = 접두의 문서 제목에서 앞 번호 · 끝 날짜 · 사본 표시를 뗀다(3.5)
+// ── 0.5.0~ (MD출력 설계서 2026-11-29) — 기본 "text", 끄면 0.4.x 와 같은 청크 ──
+// -필드: format                   = 청크 글 모양 — "text"(평문, 기본) | "md"(제목 # · 목록 - · MD 표 · 노트 >)
 //------------------------------------------------------------------
 #[derive(Debug, Clone)]
 pub struct ChunkOpts {
@@ -73,6 +76,14 @@ pub struct ChunkOpts {
     pub carry_short_line_chars: usize,
     pub sentence_endings: String,
     pub title_clean: bool,
+    pub format: String,
+}
+
+impl ChunkOpts {
+    // 청크 글을 MD 로 쓰나 (chunk.format = "md")
+    pub fn is_md(&self) -> bool {
+        self.format == "md"
+    }
 }
 
 impl Default for ChunkOpts {
@@ -107,6 +118,7 @@ impl Default for ChunkOpts {
             carry_short_line_chars: 0,
             sentence_endings: "basic".to_string(),
             title_clean: false,
+            format: "text".to_string(),
         }
     }
 }
@@ -190,6 +202,9 @@ impl ChunkConf {
         if o.sentence_endings != "basic" && o.sentence_endings != "ko" {
             return Err(format!("chunk.sentence_endings 는 basic | ko: {}", o.sentence_endings));
         }
+        if o.format != "text" && o.format != "md" {
+            return Err(format!("chunk.format 은 text | md: {}", o.format));
+        }
         Ok(())
     }
 
@@ -225,6 +240,7 @@ impl ChunkConf {
             ("carry_short_line_chars", json!(o.carry_short_line_chars), o.carry_short_line_chars != d.carry_short_line_chars),
             ("sentence_endings", json!(o.sentence_endings), o.sentence_endings != d.sentence_endings),
             ("title_clean", json!(o.title_clean), o.title_clean != d.title_clean),
+            ("format", json!(o.format), o.format != d.format),
         ];
         let mut v = v;
         if let Some(m) = v.as_object_mut() {
@@ -358,8 +374,9 @@ pub fn chunk_document(doc: &Document, o: &ChunkOpts, m: &dyn Measure) -> Vec<Chu
         let title = effective_title(&doc.title, o);
         return pack::split_blocks(&mut d, m, o, Some(&title));
     }
-    // 고정 크기 — SimpleRAG 와 같이 출처는 빈 글
-    fixed::split_text(&doc.full_text(), m, o, None, None).into_iter().map(|t| ChunkMeta::plain(t, "")).collect()
+    // 고정 크기 — SimpleRAG 와 같이 출처는 빈 글. md 면 문서 MD 를 창으로 자른다(0.5.0~)
+    let text = if o.is_md() { crate::docmodel::markdown::document_md(doc) } else { doc.full_text() };
+    fixed::split_text(&text, m, o, None, None).into_iter().map(|t| ChunkMeta::plain(t, "")).collect()
 }
 
 //------------------------------------------------------------------

@@ -10,6 +10,7 @@
 //------------------------------------------------------------------
 
 use super::assemble::Section;
+use crate::docmodel::markdown;
 use crate::pyutil;
 
 const FIND_LEN: usize = 24;                 // 청크 머리·꼬리에서 대조할 글자 수(공백 뺀)
@@ -20,10 +21,12 @@ const FIND_MIN: usize = 8;                  // 이보다 짧으면 흔한 글이
 // 쪽 찾기 상태
 // -필드: secs   = 절 번호 → (절 글, 바이트마다의 쪽, 다음 찾기 시작 자리)
 // -필드: prefix = 청크에 접두가 붙어 있나(붙어 있을 때만 떼고 대조한다)
+// -필드: md     = 청크 글이 MD 인가(chunk.format = "md") — 절 글도 MD 로 만들어 같은 기호로 대조한다
 //------------------------------------------------------------------
 pub struct PageFinder {
     secs: std::collections::HashMap<i64, (String, Vec<Option<i64>>, usize)>,
     prefix: bool,
+    md: bool,
 }
 
 impl PageFinder {
@@ -31,20 +34,22 @@ impl PageFinder {
     // 새 쪽 찾기
     //
     // -in: prefix = 청크에 "[문서 > 절]\n" 접두가 붙어 있나
+    // -in: md     = 청크 글이 MD 인가
     //
     // -out: PageFinder
     // -out: error = 예외 없음
     //------------------------------------------------------------------
-    pub fn new(prefix: bool) -> PageFinder {
-        PageFinder { secs: Default::default(), prefix }
+    pub fn new(prefix: bool, md: bool) -> PageFinder {
+        PageFinder { secs: Default::default(), prefix, md }
     }
 
     // 절 글 준비(한 번 만들어 둔다)
     fn sec(&mut self, sec: &Section) -> &mut (String, Vec<Option<i64>>, usize) {
+        let md = self.md;
         self.secs.entry(sec.id).or_insert_with(|| {
             let mut hay = String::new();
             let mut pg = vec![];
-            for (t, p) in unit_pages(sec) {
+            for (t, p) in unit_pages(sec, md) {
                 for ch in t.chars().filter(|c| !pyutil::is_space(*c)) {
                     hay.push(ch);
                     // 바이트 자리로 찾으므로 글자의 바이트 수만큼 같은 쪽을 채운다
@@ -110,19 +115,30 @@ impl PageFinder {
 // 절 단위와 그 쪽 (section_units 와 같은 순서·같은 글)
 //=> 제목은 제목 블록의 쪽, 표 머리글·행은 표 블록의 쪽, 그 밖은 블록의 쪽.
 //
+//   md 면 제목 · 블록을 청크와 같은 MD 렌더러로 쓴다("## 제목" · "- 항목" · MD 표) — 머리 · 꼬리 대조가 맞게.
+//
 // -in: sec = 절
+// -in: md  = MD 글로 만드나
 //
 // -out: (글, 쪽) 목록
 // -out: error = 예외 없음
 //------------------------------------------------------------------
-fn unit_pages(sec: &Section) -> Vec<(String, Option<i64>)> {
+fn unit_pages(sec: &Section, md: bool) -> Vec<(String, Option<i64>)> {
     let mut out = vec![];
     if let Some(h) = &sec.heading {
         if !h.synthetic && !pyutil::strip(&h.text).is_empty() {
-            out.push((h.text.clone(), h.page));
+            let t = if md { markdown::heading_md(h.level.max(1), &h.text) } else { h.text.clone() };
+            out.push((t, h.page));
         }
     }
     for b in &sec.blocks {
+        if md {
+            let s = markdown::block_md(b);
+            if !s.is_empty() {
+                out.push((s, b.page));
+            }
+            continue;
+        }
         // 표든 문단이든 공백을 빼고 대조하므로 블록 글 전체를 그 블록의 쪽으로 둔다
         if !pyutil::strip(&b.text).is_empty() {
             out.push((b.text.clone(), b.page));

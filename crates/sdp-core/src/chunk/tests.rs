@@ -230,7 +230,7 @@ fn rechunk_from_json() {
     let direct = chunks_json(&chunk_document(&d, &o, &CharMeasure), &CharMeasure, &d.title);
     let v = api::chunk(&d.to_json(), &serde_json::json!({"unit": "chars", "tokens": 60, "overlap": 4, "min_tokens": 1, "table_whole": 0})).unwrap();
     assert_eq!(v["chunks"], direct);
-    assert_eq!(v["chunk_version"], 1);
+    assert_eq!(v["chunk_version"], CHUNK_VERSION);
     assert_eq!(v["chunking"]["unit"], "chars");
     // 토큰 단위인데 토크나이저 경로가 없다
     assert_eq!(api::chunk(&d.to_json(), &serde_json::Value::Null).unwrap_err().0, api::EINVAL);
@@ -454,5 +454,159 @@ fn new_options_json() {
                 serde_json::json!({"unit": "chars", "short": "keep"}),
                 serde_json::json!({"unit": "chars", "sentence_endings": "en"})] {
         assert_eq!(api::chunk(&d.to_json(), &bad).unwrap_err().0, api::EINVAL, "{}", bad);
+    }
+}
+
+// ── 0.5.0~ chunk.format = "md" (MD출력 설계서 §8) ──
+
+// MD 청크 옵션
+fn md_opts(tokens: usize) -> ChunkOpts {
+    ChunkOpts { format: "md".to_string(), ..opts(tokens) }
+}
+
+// 값 n행 · 머리글 없는 표
+fn table_no_header(n: usize) -> Block {
+    let rows: Vec<Vec<String>> = (0..n).map(|i| vec![format!("항목{:02}", i), format!("{}원", i * 1000)]).collect();
+    let text = rows.iter().map(|r| format!("| {} |", r.join(" | "))).collect::<Vec<_>>().join("\n");
+    let mut b = Block::table(rows, 0).pg(Some(1));
+    b.text = text;
+    b
+}
+
+#[test]
+// format 을 주지 않으면 "text" 와 같고 chunking 에 format 키가 없다 — md 는 다른 글
+fn md_default_unchanged() {
+    let mut d = Document::new("docx", "문서");
+    d.blocks.push(Block::new(B::HEADING, "제1장 총칙").lv(1).pg(Some(1)));
+    d.blocks.push(Block::new(B::LIST_ITEM, "• 항목").lv(1).pg(Some(1)));
+    d.blocks.push(table(20, 2));
+    let a = chunk_document(&d, &opts(60), &CharMeasure);
+    let mut o = opts(60);
+    o.format = "text".into();
+    assert_eq!(a, chunk_document(&d, &o, &CharMeasure));
+    assert!(ChunkConf::default().to_json().get("format").is_none());
+    let m = chunk_document(&d, &md_opts(60), &CharMeasure);
+    assert_ne!(a, m);
+    assert!(body(&m[0].text).starts_with("# 제1장 총칙\n\n- 항목"), "{:?}", m[0].text);
+}
+
+#[test]
+// 작은 문서 하나가 한 청크 — 제목 · 문단 · 목록(줄바꿈 하나) · MD 표 · 노트가 빈 줄로 나뉜다
+fn md_whole_section() {
+    let mut d = Document::new("docx", "보고서");
+    d.blocks.push(Block::new(B::HEADING, "3. 예산 현황").lv(1));
+    d.blocks.push(Block::new(B::PARAGRAPH, "다음과 같다."));
+    d.blocks.push(Block::new(B::LIST_ITEM, "• 본예산 기준").lv(1));
+    d.blocks.push(Block::new(B::LIST_ITEM, "추경 제외").lv(2));
+    d.blocks.push(Block::table(vec![vec!["부서".into(), "예산".into()], vec!["총무팀".into(), "1,200".into()]], 1));
+    d.blocks.push(Block::new(B::NOTE, "출처: 예산과"));
+    let c = chunk_document(&d, &md_opts(500), &CharMeasure);
+    assert_eq!(c.len(), 1);
+    assert_eq!(
+        c[0].text,
+        "[보고서 > 3. 예산 현황]\n# 3. 예산 현황\n\n다음과 같다.\n\n- 본예산 기준\n  - 추경 제외\n\n| 부서 | 예산 |\n|---|---|\n| 총무팀 | 1,200 |\n\n> 출처: 예산과"
+    );
+}
+
+#[test]
+// 큰 표를 행으로 쪼개면 조각마다 MD 머리글 + 구분 줄이 앞에 붙고, 조각 끝에 홀로 남지 않는다
+fn md_table_header_repeats() {
+    let mut d = Document::new("docx", "표");
+    d.blocks.push(Block::new(B::HEADING, "예산").lv(1).pg(Some(1)));
+    d.blocks.push(table(30, 1));
+    let c = chunk_document(&d, &md_opts(80), &CharMeasure);
+    assert!(c.len() > 2);
+    let hdr = "| 이름 | 금액 |\n|---|---|";
+    assert!(body(&c[0].text).starts_with(&format!("# 예산\n\n{}\n| 항목00 |", hdr)), "{:?}", c[0].text);
+    for x in &c[1..] {
+        let b = body(&x.text).trim_start();
+        assert!(b.starts_with(hdr), "머리글 없음: {:?}", b);
+    }
+    for x in &c {
+        assert_ne!(x.text.lines().last(), Some("|---|---|"), "머리글이 끝에 홀로: {:?}", x.text);
+    }
+}
+
+#[test]
+// 머리글 행이 없는 표도 조각마다 빈 머리글 + 구분 줄(MD 표가 되게)
+fn md_table_no_header() {
+    let mut d = Document::new("pptx", "표");
+    d.blocks.push(table_no_header(30));
+    let c = chunk_document(&d, &md_opts(80), &CharMeasure);
+    assert!(c.len() > 2);
+    for x in &c {
+        let b = body(&x.text).trim_start();
+        assert!(b.starts_with("|  |  |\n|---|---|\n| 항목"), "빈 머리글 없음: {:?}", b);
+    }
+}
+
+#[test]
+// MD 청크도 쪽을 찾는다 — 절 글을 같은 MD 렌더러로 만들므로 "# " · "- " 가 대조를 깨지 않는다
+fn md_pages_follow() {
+    let mut d = Document::new("pdf", "문");
+    d.blocks.push(Block::new(B::HEADING, "제목").lv(1).pg(Some(1)));
+    for p in 1..=3 {
+        d.blocks.push(Block::new(B::LIST_ITEM, format!("{}쪽 항목 {}", p, "라".repeat(50))).lv(1).pg(Some(p)));
+    }
+    let c = chunk_document(&d, &md_opts(70), &CharMeasure);
+    let pages: Vec<i64> = c.iter().filter_map(|x| x.page).collect();
+    assert_eq!(pages.len(), c.len(), "쪽을 못 찾은 청크: {:?}", c);
+    assert!(pages.windows(2).all(|w| w[0] <= w[1]));
+    assert_eq!(pages.first(), Some(&1));
+    assert_eq!(pages.last(), Some(&3));
+    assert!(c.iter().any(|x| x.text.contains("- 2쪽 항목")));
+}
+
+#[test]
+// 고정 크기 + md 는 문서 MD 를 창으로 자른다
+fn md_fixed() {
+    let mut d = Document::new("docx", "문");
+    d.blocks.push(Block::new(B::HEADING, "제목").lv(1));
+    d.blocks.push(Block::new(B::LIST_ITEM, "항목").lv(1));
+    let mut o = md_opts(100);
+    o.mode = "fixed".into();
+    o.overlap = 10;
+    let c = chunk_document(&d, &o, &CharMeasure);
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].text, "# 제목\n\n- 항목");
+}
+
+#[test]
+// 옵션 — chunk.format 읽기 · 검사 · chunking 기록, 호출 옵션 markdown
+fn md_options() {
+    use crate::api;
+    let mut d = Document::new("docx", "문서");
+    d.blocks.push(Block::new(B::HEADING, "제1장").lv(2));
+    d.blocks.push(Block::new(B::PARAGRAPH, "본문 글입니다."));
+    let v = api::chunk(&d.to_json(), &serde_json::json!({"unit": "chars", "min_tokens": 1, "format": "md"})).unwrap();
+    assert_eq!(v["chunking"]["format"], "md");
+    assert!(v["chunks"][0]["text"].as_str().unwrap().contains("## 제1장\n\n본문 글입니다."));
+    assert_eq!(api::chunk(&d.to_json(), &serde_json::json!({"unit": "chars", "format": "html"})).unwrap_err().0, api::EINVAL);
+    let o = api::options_from_json(&serde_json::json!({"chunk": {"format": "md"}})).unwrap();
+    assert!(o.chunk.opts.is_md());
+    assert!(api::call_opts_from_json(&serde_json::json!({"markdown": true})).unwrap().markdown);
+    assert!(!api::call_opts_from_json(&serde_json::Value::Null).unwrap().markdown);
+    assert_eq!(api::call_opts_from_json(&serde_json::json!({"markdown": 1})).unwrap_err().0, api::EINVAL);
+}
+
+#[test]
+// 표 머리글 + 첫 행이 예산을 넘어도 머리글만 든 청크는 없다 (chunk_version 2) — text · md 모두
+fn header_never_alone() {
+    let mut d = Document::new("xlsx", "표");
+    let mut h = Block::new(B::HEADING, "시트").lv(1).pg(Some(1));
+    h.synthetic = true;
+    d.blocks.push(h);
+    d.blocks.push(table(5, 1));
+    for o in [opts(25), md_opts(40)] {
+        let c = chunk_document(&d, &o, &CharMeasure);
+        assert!(c.len() >= 5, "{:?}", c);
+        for x in &c {
+            assert!(x.text.contains("| 항목"), "머리글만 든 청크({}): {:?}", o.format, x.text);
+            assert!(x.text.contains("| 이름 | 금액 |"), "머리글 없음({}): {:?}", o.format, x.text);
+        }
+        // 값 행은 빠짐없이 한 번씩
+        for i in 0..5 {
+            assert_eq!(c.iter().filter(|x| x.text.contains(&format!("항목{:02}", i))).count(), 1);
+        }
     }
 }

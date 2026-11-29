@@ -5,6 +5,7 @@
 //------------------------------------------------------------------
 
 use crate::docmodel::blocks::{self as B, Block, Document};
+use crate::docmodel::markdown;
 use crate::pyutil;
 use crate::structure;
 
@@ -99,8 +100,12 @@ pub fn build_sections(doc: &mut Document) -> Vec<Section> {
 //------------------------------------------------------------------
 // 절 본문의 단위 목록 — (글자, 머리글)
 //=> 표는 행 하나가 단위(값 행에는 머리글을 함께 적는다), 그 밖은 블록 하나가 단위.
+//   md 면 같은 단위를 MD 글로 쓴다(section_units_md, 0.5.0~).
 //------------------------------------------------------------------
-pub fn section_units(sec: &Section, keep_whole: Option<&dyn Fn(&str) -> bool>) -> Vec<Unit> {
+pub fn section_units(sec: &Section, keep_whole: Option<&dyn Fn(&str) -> bool>, md: bool) -> Vec<Unit> {
+    if md {
+        return section_units_md(sec, keep_whole);
+    }
     let mut units = vec![];
     if let Some(h) = &sec.heading {
         if !h.synthetic && !pyutil::strip(&h.text).is_empty() {
@@ -129,6 +134,57 @@ pub fn section_units(sec: &Section, keep_whole: Option<&dyn Fn(&str) -> bool>) -
         }
         if !pyutil::strip(&b.text).is_empty() {
             units.push((strip_blank_lines(&b.text), None, false));
+        }
+    }
+    units
+}
+
+//------------------------------------------------------------------
+// 절 본문의 단위 목록 — MD 판 (chunk.format = "md", MD출력 설계서 3.3)
+//=> 단위를 나누는 법은 section_units 와 같고 글만 MD 로 쓴다.
+//    1) 절 제목 = "#"×수준 + 제목
+//    2) 블록 = 앞에 "\n" + 블록 MD — 단위는 "\n" 으로 이어지므로 블록 사이가 빈 줄이 된다
+//       (GFM 에서 표 · 목록 바로 아랫줄 글이 그 표 · 목록에 붙지 않게). 절 첫 단위 · 목록 다음 목록은 붙인다
+//    3) 표 = 머리글 단위("\n" + 머리글 줄 + 구분 줄) + 값 행 단위들. 머리글 행이 0개여도 빈 머리글 단위를 만들어
+//       조각마다 다시 붙게 한다(MD 표는 머리글 줄이 있어야 한다). 작은 표는 MD 표 전체가 한 단위
+//
+// -in: sec        = 절
+// -in: keep_whole = 작은 표인가(MD 표 글로 잰다)
+//
+// -out: 단위 목록
+// -out: error = 예외 없음
+//------------------------------------------------------------------
+fn section_units_md(sec: &Section, keep_whole: Option<&dyn Fn(&str) -> bool>) -> Vec<Unit> {
+    let mut units: Vec<Unit> = vec![];
+    if let Some(h) = &sec.heading {
+        if !h.synthetic && !pyutil::strip(&h.text).is_empty() {
+            units.push((markdown::heading_md(h.level.max(1), &h.text), None, false));
+        }
+    }
+    let mut prev_list = false;
+    for b in &sec.blocks {
+        let is_list = b.kind == B::LIST_ITEM;
+        let gap = if units.is_empty() || (prev_list && is_list) { "" } else { "\n" };
+        let rows = b.rows.as_ref().filter(|r| b.kind == B::TABLE && !r.is_empty());
+        if let Some(rows) = rows {
+            let (header, body) = markdown::table_parts(rows, b.header_rows);
+            let full = if body.is_empty() { header.clone() } else { format!("{}\n{}", header, body.join("\n")) };
+            if keep_whole.map(|f| f(&full)).unwrap_or(false) || body.is_empty() {
+                units.push((format!("{}{}", gap, full), None, true));
+            } else {
+                let hdr = format!("{}{}", gap, header);
+                units.push((hdr.clone(), None, false));
+                for ln in body {
+                    units.push((ln, Some(hdr.clone()), false));
+                }
+            }
+            prev_list = false;
+            continue;
+        }
+        let s = markdown::block_md(b);
+        if !s.is_empty() {
+            units.push((format!("{}{}", gap, s), None, false));
+            prev_list = is_list;
         }
     }
     units

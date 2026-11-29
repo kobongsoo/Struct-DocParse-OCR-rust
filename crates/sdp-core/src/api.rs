@@ -210,6 +210,8 @@ fn apply_chunk(c: &mut ChunkConf, v: &Value, allow_enabled: bool) -> Result<Opti
             "carry_short_line_chars" => o.carry_short_line_chars = uint(v, "chunk.carry_short_line_chars")?,
             "sentence_endings" => o.sentence_endings = text(v, "chunk.sentence_endings")?,
             "title_clean" => o.title_clean = boolv(v, "chunk.title_clean")?,
+            // ── 0.5.0~ (MD출력 설계서 4.2) — 청크 글 모양 text | md ──
+            "format" => o.format = text(v, "chunk.format")?,
             _ => return Err((EINVAL, format!("모르는 옵션: chunk.{}", k))),
         }
     }
@@ -461,6 +463,7 @@ pub fn doc_json(doc: &Document, info: &ocr::DocOcr) -> Value {
 // -필드: ocr        = OCR 켬/끔 덮어쓰기
 // -필드: chunk      = 청킹 설정(Some 이면 결과에 chunks 를 붙인다, 0.3.0~)
 // -필드: ocr_force  = 글자층이 있어도 OCR 해 고칠 쪽(0.4.0~ ocr.force_pages · force_when · force_mode)
+// -필드: markdown   = 결과에 문서 전체 MD 글 "markdown" 을 붙인다(0.5.0~ MD출력 설계서 4.1)
 //------------------------------------------------------------------
 #[derive(Debug, Default, Clone)]
 pub struct CallOpts {
@@ -469,6 +472,7 @@ pub struct CallOpts {
     pub ocr: Option<bool>,
     pub chunk: Option<ChunkConf>,
     pub ocr_force: Option<ocr::fix::Force>,
+    pub markdown: bool,
 }
 
 //------------------------------------------------------------------
@@ -528,6 +532,8 @@ pub fn call_opts_from_json(j: &Value) -> Result<CallOpts, (i32, String)> {
             }
             // 청킹 켜기(0.3.0~) — true · 객체면 결과에 chunks 를 붙인다
             "chunk" => c.chunk = resolve_chunk(v)?,
+            // 문서 MD 글 붙이기(0.5.0~)
+            "markdown" => c.markdown = boolv(v, "markdown")?,
             _ => return Err((EINVAL, format!("모르는 호출 옵션: {}", k))),
         }
     }
@@ -562,6 +568,9 @@ pub fn parse(path: &str, c: &CallOpts) -> ApiResult {
             let f = move |i: usize, _n: usize| set.contains(&i);
             let doc = docmodel::extract_document_keep(path, title, Some(&f)).map_err(|e| (EPARSE, e))?;
             let mut out = doc_json(&doc, &ocr::DocOcr::default());
+            if c.markdown {
+                attach_markdown(&mut out, &doc);
+            }
             if let Some(cc) = &c.chunk {
                 attach_chunks(&mut out, &doc, cc)?;
             }
@@ -583,12 +592,31 @@ pub fn parse(path: &str, c: &CallOpts) -> ApiResult {
         if let (Some(r), Some(o)) = (forced, out.get_mut("ocr").and_then(|x| x.as_object_mut())) {
             o.insert("forced".into(), r);
         }
+        // MD 를 켠 호출에만 markdown 을 붙인다(0.5.0~) — 끈 호출은 0.4.x 와 같다
+        if c.markdown {
+            attach_markdown(&mut out, &doc);
+        }
         // 청킹을 켠 호출에만 chunk_version · chunking · chunks 를 붙인다 — 끈 호출은 0.2.x 와 글자 하나까지 같다
         if let Some(cc) = &c.chunk {
             attach_chunks(&mut out, &doc, cc)?;
         }
         Ok(out)
     })
+}
+
+//------------------------------------------------------------------
+// 문서 전체 MD 글 → 결과 JSON 의 "markdown" (0.5.0~ MD출력 설계서 4.1)
+//=> 블록 경로면 블록을 MD 로(머리말 · 꼬리말 · 목차 뺌), 폴백 평문이면 raw_text 그대로.
+//
+// -in: out = 결과 JSON(객체) / doc = 추출 결과
+//
+// -out: 없음
+// -out: error = 예외 없음
+//------------------------------------------------------------------
+fn attach_markdown(out: &mut Value, doc: &Document) {
+    if let Some(o) = out.as_object_mut() {
+        o.insert("markdown".into(), json!(docmodel::markdown::document_md(doc)));
+    }
 }
 
 //------------------------------------------------------------------
