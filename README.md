@@ -91,11 +91,23 @@ Copy-Item .\models\ocr\* .\target\release\models\ocr\
 ### 5. 배포 묶음
 
 ```powershell
-python scripts\package.py windows-x64 target\release\struct_docparse.dll 0.1.1 target\release\sdp.exe
-# → dist\struct_docparse-0.1.1-windows-x64.zip (lib\ 에 DLL · sdp · 런타임 · 모델, include · bindings · examples · doc)
+python scripts\package.py windows-x64 target\release\struct_docparse.dll 0.5.0 target\release\sdp.exe
+# → dist\struct_docparse-0.5.0-windows-x64.zip (lib\ 에 DLL · sdp · 런타임 · 모델, include · bindings · examples · doc)
 ```
 
 `package.py` 는 런타임을 `third_party/`, 모델을 `models/ocr/` 에서 가져가고 라이선스 문서를 묶음의 `licenses/` 에 넣는다.
+
+### 6. 릴리스 한 번에 (0.5.0~)
+
+단위 시험 → 빌드 → 런타임 · 모델 두기 → 확인(version · docx · 그림 OCR · MD ↔ text 비교) → 묶기를 한 번에 한다.
+판 이름은 `Cargo.toml` 버전 + git 해시(커밋 안 한 변경이 있으면 `-dirty`).
+
+```powershell
+scripts\release.bat                 # → dist\struct_docparse-<버전>-<해시>-windows-x64.zip
+bash scripts/release.sh             # Git Bash 면 빌드서버로(linux-build.sh), 리눅스면 그 자리에서 → ...-linux-x64.tgz
+```
+
+`--skip-test` · `--skip-compare` 로 단계를 건너뛸 수 있다.
 
 ## 빌드 (리눅스)
 
@@ -193,6 +205,20 @@ DecideRAG 에 붙여 보며 찾은 기법을 옵션으로 더했다. **모두 �
 - Python 바인딩 `parse(path, ocr={"force_when": "missing_digits"})` — `ocr` 에 사전을 주면 호출 옵션 그대로
 - 자세한 규칙 · 측정: 연동설명서 3-12 · 3-13, 검토서 `plan/청킹기법_추가검토_DecideRAG_20261127.md`
 
+### 마크다운(MD) 출력 (0.5.0)
+
+블록(제목 · 목록 · 표 · 노트 · 코드)을 MD 글로 쓰는 렌더러 하나를 추출과 청킹이 함께 쓴다. **둘 다 기본 꺼짐**이다.
+
+| | 켜는 법 | 결과 |
+|---|---|---|
+| 문서 MD | 호출 옵션 `"markdown": true` · CLI `sdp md <파일>` · `sdp parse <파일> --md` | 결과에 `"markdown"` (문서 전체 MD) |
+| MD 청크 | 청킹 옵션 `chunk.format = "md"` · CLI `--chunk-format md` | 청크 `text` 가 MD — 자르는 기준은 블록 그대로, 표를 쪼개도 조각마다 MD 머리글 |
+
+- 청크 크기는 MD 글(`#` · `- ` · `|---|` 포함)로 잰다 — 같은 크기면 md 가 조금 더 잘게 나뉠 수 있다
+- 함께 바뀐 것: `blocks_version` 7 → 8 (docx 목록 스타일만 쓴 문단 → `list_item`), `chunk_version` 1 → 2 (머리글만 든 청크 없앰) — 저장한 결과 · 색인은 다시 만든다
+- 비교 시험: `scripts\compare_md_text.bat` · `bash scripts/compare_md_text.sh` → `work/md_vs_text/report.md` (같은 parse 결과로 text ↔ md 추출 · 청크를 나란히, 옵션을 안 주면 0.4.0 과 같은지도 확인)
+- 자세한 규칙: 연동설명서 요약 "마크다운(MD)으로 받기", 설계서 `plan/MD출력_설계서_20261129.md`
+
 ## 같음 검증 (분리 전 SimpleRAG 와 글자 하나까지 같은지)
 
 분리 전 SimpleRAG 는 OCR 구조 분석 · 본문 밖 글이 없으므로 `--no-layout --no-extra-text` 로 비교한다(블록 버전 5 출력).
@@ -215,12 +241,12 @@ SimpleRAG `rust/simplerag/src/docparse.rs` 가 exe 옆 `struct_docparse.dll`(또
 
 ## 버전
 
-- DLL: `Cargo.toml` 의 workspace 버전 (0.4.0)
+- DLL: `Cargo.toml` 의 workspace 버전 (0.5.0)
   - Windows: `struct_docparse.dll` · `sdp.exe` 파일 속성 '자세히' 탭에 파일 버전 · 제품 이름 · 저작권 · 언어(빌드 때 `crates/winres.rs` 가 VERSIONINFO 를 넣는다 — Windows SDK 의 `rc.exe` 필요, 없으면 경고만)
   - 리눅스: `readelf -n libstruct_docparse.so` 의 `struct_docparse` 노트, 또는 `strings libstruct_docparse.so | grep struct_docparse`
 - ABI: `sdp_abi_version()` = 1 — 함수를 빼거나 인자를 바꿀 때만 올린다
-- 추출 결과: `blocks_version` = 7 — 블록 결과가 바뀌는 변경마다 올린다(SimpleRAG 가 재인덱싱 판정에 쓴다). 7 = 본문 밖 글(0.2.0)
-- 청크 결과: `chunk_version` = 1 — 청크 결과가 바뀌는 변경마다 올린다(0.3.0~). 청크를 저장하는 쪽은 `blocks_version` 과 함께 본다
+- 추출 결과: `blocks_version` = 8 — 블록 결과가 바뀌는 변경마다 올린다(SimpleRAG 가 재인덱싱 판정에 쓴다). 7 = 본문 밖 글(0.2.0), 8 = docx 목록 스타일(0.5.0)
+- 청크 결과: `chunk_version` = 2 — 청크 결과가 바뀌는 변경마다 올린다(0.3.0~). 청크를 저장하는 쪽은 `blocks_version` 과 함께 본다. 2 = 머리글만 든 청크 없앰(0.5.0)
 - OCR 엔진: `ppocrv6-tiny-det+ko-ppocrv5-mobile-rec/1` — 바뀌면 옛 OCR 캐시를 버린다
 
 ## 라이선스
