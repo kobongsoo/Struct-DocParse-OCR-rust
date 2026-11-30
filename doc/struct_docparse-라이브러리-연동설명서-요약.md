@@ -20,7 +20,7 @@
 ## 2. 배포 묶음 구성
 
 ```
-struct_docparse-<버전>-{windows|linux}-x64/
+struct_docparse-<버전>-{windows-x64|linux-x64|macos-arm64}/   ← [bong][2026-11-30] macos-arm64 추가 (lib/ 에 .dylib)
 ├─ lib/        ← 폴더째 둔다 (파일끼리 같은 폴더에 있어야 함)
 │  ├─ struct_docparse.dll / libstruct_docparse.so (+ Windows: .dll.lib)
 │  ├─ sdp(.exe)              시험용 CLI

@@ -5,13 +5,19 @@
 #    1) lib/ 에 라이브러리 + sdp(시험 CLI) + pdfium + onnxruntime + models/ocr — 라이브러리는 "자기 옆"에서 런타임을 찾는다
 #    2) include/ · bindings/ · examples/ · doc/ · README.md · licenses/(pdfium · onnxruntime 라이선스)
 #    3) VERSION · SHA256SUMS
-#    4) windows-x64 는 zip, linux-x64 는 tgz(실행 권한 유지)
+#    4) windows-x64 는 zip, linux-x64 · macos-arm64 는 tgz(실행 권한 유지)
 #
-#   사용: python scripts/package.py <windows-x64|linux-x64> <라이브러리 파일> <버전> [sdp 실행 파일]
+#   사용: python scripts/package.py <windows-x64|linux-x64|macos-arm64> <라이브러리 파일> <버전> [sdp 실행 파일]
+#
+# [bong][2026-11-30] macos-arm64(Apple Silicon) 묶음 추가.
+#=> 런타임: third_party/pdfium/macos-arm64/libpdfium.dylib · third_party/onnxruntime/macos-arm64/libonnxruntime.dylib
+#=> macOS 에서만 만들 수 있다 — 라이브러리 설치 이름을 @rpath 로 바꾸고(install_name_tool) 다시 서명(codesign)해야 하기 때문.
+#   예) python3 scripts/package.py macos-arm64 target/release/libstruct_docparse.dylib 0.5.0+<커밋> target/release/sdp
 #------------------------------------------------------------------
 import hashlib
 import os
 import shutil
+import subprocess  # [bong][2026-11-30] macOS 설치 이름 바꾸기 · 서명(install_name_tool · codesign) 호출용
 import sys
 import tarfile
 import zipfile
@@ -33,7 +39,19 @@ RUNTIME = {
         (os.path.join(ROOT, "third_party", "onnxruntime", "linux-x64", "libonnxruntime_providers_shared.so"),
          "libonnxruntime_providers_shared.so"),
     ],
+    # [bong][2026-11-30] macOS Apple Silicon — 라이브러리가 이 이름(config.rs PDFIUM_LIB · ORT_LIB)으로 자기 옆에서 찾는다.
+    # => onnxruntime 은 CPU 만 쓰므로 providers_shared 가 필요 없다(휠에도 없음).
+    "macos-arm64": [
+        (os.path.join(ROOT, "third_party", "pdfium", "macos-arm64", "libpdfium.dylib"), "libpdfium.dylib"),
+        (os.path.join(ROOT, "third_party", "onnxruntime", "macos-arm64", "libonnxruntime.dylib"), "libonnxruntime.dylib"),
+    ],
 }
+
+# [bong][2026-11-30] 묶음 안의 macOS 라이브러리 설치 이름(install name)
+# => cargo 가 만든 dylib 의 설치 이름은 빌드 폴더 절대경로(target/release/build/.../libstruct_docparse.dylib)라서
+#    C/C++ 프로그램이 링크해 쓰면 다른 PC 에서 그 경로를 찾다가 실패한다. @rpath 로 바꿔 두면
+#    링크하는 쪽이 -Wl,-rpath,<lib 폴더> 로 위치를 정할 수 있다. (ctypes · JNA · libloading 처럼 경로로 여는 쪽은 상관없음)
+MAC_INSTALL_NAME = "@rpath/libstruct_docparse.dylib"
 
 
 #------------------------------------------------------------------
@@ -97,10 +115,37 @@ def sha256(path):
 
 
 #------------------------------------------------------------------
+# [bong][2026-11-30] macOS 라이브러리 설치 이름을 @rpath 로 바꾸고 다시 서명
+#=> install_name_tool 로 고치면 링커가 붙인 ad-hoc 서명이 깨진다. Apple Silicon 은 서명이 깨진
+#   코드를 적재하지 않으므로(killed: 9) codesign -s - 로 ad-hoc 서명을 다시 붙인다.
+#
+# -in: path = 묶음 안의 libstruct_docparse.dylib 경로
+#
+# -out: 없음
+# -out: error = macOS 가 아니거나 도구 실행이 실패하면 SystemExit
+#------------------------------------------------------------------
+def fix_mac_dylib(path):
+    assert os.path.isfile(path), f'dylib not found: {path}'
+    if sys.platform != "darwin":  # install_name_tool · codesign 은 macOS 에만 있다
+        raise SystemExit("macos-arm64 묶음은 macOS 에서 만들어야 합니다 (install_name_tool · codesign 필요)")
+    try:
+        # 설치 이름 바꾸기: 빌드 폴더 절대경로 → @rpath/libstruct_docparse.dylib
+        subprocess.run(["install_name_tool", "-id", MAC_INSTALL_NAME, path], check=True, capture_output=True)
+        # ad-hoc 서명 다시 붙이기(-s - = 인증서 없이 ad-hoc, --force = 기존 서명 덮어쓰기)
+        subprocess.run(["codesign", "--force", "-s", "-", path], check=True, capture_output=True)
+        # 확인: 설치 이름이 바뀌었는지
+        out = subprocess.run(["otool", "-D", path], check=True, capture_output=True, text=True).stdout
+        if MAC_INSTALL_NAME not in out:
+            raise SystemExit("설치 이름 바꾸기 실패: %s" % out.strip())
+    except subprocess.CalledProcessError as e:
+        raise SystemExit("[error]fix_mac_dylib=>%s %s" % (e.cmd[0], (e.stderr or b"").decode("utf-8", "replace").strip()))
+
+
+#------------------------------------------------------------------
 # 묶음 만들기 (핵심)
 #
-# -in: plat    = "windows-x64" | "linux-x64"
-# -in: libfile = 빌드한 라이브러리(struct_docparse.dll · libstruct_docparse.so)
+# -in: plat    = "windows-x64" | "linux-x64" | "macos-arm64"   ([bong][2026-11-30] macos-arm64 추가)
+# -in: libfile = 빌드한 라이브러리(struct_docparse.dll · libstruct_docparse.so · libstruct_docparse.dylib)
 # -in: version = "0.1.0+해시"
 # -in: sdp     = 시험 CLI 실행 파일(없으면 None)
 #
@@ -109,7 +154,7 @@ def sha256(path):
 #------------------------------------------------------------------
 def package(plat, libfile, version, sdp=None):
     if plat not in RUNTIME:
-        raise SystemExit("모르는 플랫폼: %s (windows-x64 · linux-x64)" % plat)
+        raise SystemExit("모르는 플랫폼: %s (windows-x64 · linux-x64 · macos-arm64)" % plat)
     tag = version.replace("+", "-")
     name = "struct_docparse-%s-%s" % (tag, plat)
     out = os.path.join(ROOT, "dist", name)
@@ -124,6 +169,12 @@ def package(plat, libfile, version, sdp=None):
         shutil.copy2(libfile + ".lib", lib)
     if sdp:
         shutil.copy2(sdp, lib)
+    #==============================================================
+    # [bong][2026-11-30] macOS — 묶음 안 dylib 의 설치 이름을 @rpath 로 (원본 target/ 파일은 건드리지 않는다)
+    #==============================================================
+    if plat == "macos-arm64":
+        fix_mac_dylib(os.path.join(lib, os.path.basename(libfile)))
+    #==============================================================
     for src, dst in RUNTIME[plat]:
         if not os.path.isfile(src):
             raise SystemExit("런타임 파일이 없습니다: %s" % src)
@@ -147,8 +198,13 @@ def package(plat, libfile, version, sdp=None):
     for base, _, files in os.walk(os.path.join(lic, "onnxruntime")):
         # 라이브러리 파일은 lib/ 에 있으므로 라이선스 폴더에서는 뺀다
         for fn in files:
-            if fn.endswith((".dll", ".so")):
+            if fn.endswith((".dll", ".so", ".dylib")):  # [bong][2026-11-30] macOS .dylib 도 뺀다
                 os.remove(os.path.join(base, fn))
+    # [bong][2026-11-30] 라이선스가 빠지면 묶음을 만들지 않는다
+    # => copy_tree 는 git 에 커밋된 파일만 넣으므로, 새 플랫폼 파일을 커밋하지 않고 묶으면 라이선스 없이 배포될 수 있다(MIT · Apache-2.0 위반).
+    for need in (os.path.join(lic, "pdfium", "BSD-3-Clause.txt"), os.path.join(lic, "onnxruntime", "LICENSE")):
+        if not os.path.isfile(need):
+            raise SystemExit("라이선스 파일이 묶음에 없습니다: %s — third_party 의 %s 파일을 git 에 커밋했는지 확인" % (os.path.relpath(need, out), plat))
     shutil.copy2(os.path.join(ROOT, "third_party", "README.md"), os.path.join(lic, "THIRD_PARTY.md"))
     # 3) 판 · 체크섬
     with open(os.path.join(out, "VERSION"), "w", encoding="utf-8", newline="\n") as f:
@@ -160,13 +216,13 @@ def package(plat, libfile, version, sdp=None):
             lines.append("%s  %s" % (sha256(p), os.path.relpath(p, out).replace("\\", "/")))
     with open(os.path.join(out, "SHA256SUMS"), "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(sorted(lines, key=lambda l: l[66:])) + "\n")
-    # 4) 압축 — 리눅스는 실행 권한(sdp · .so)을 살린다
-    if plat == "linux-x64":
+    # 4) 압축 — 리눅스 · macOS 는 실행 권한(sdp · .so · .dylib)을 살린다
+    if plat in ("linux-x64", "macos-arm64"):  # [bong][2026-11-30] macos-arm64 도 tgz
         arc = out + ".tgz"
         with tarfile.open(arc, "w:gz") as t:
             # 실행 파일 · 공유 라이브러리는 755, 나머지 644
             def mode(ti):
-                ti.mode = 0o755 if (ti.isdir() or ti.name.endswith(".so") or ti.name.endswith("/sdp")) else 0o644
+                ti.mode = 0o755 if (ti.isdir() or ti.name.endswith((".so", ".dylib")) or ti.name.endswith("/sdp")) else 0o644
                 ti.uid = ti.gid = 0
                 ti.uname = ti.gname = "root"
                 return ti
@@ -184,5 +240,5 @@ def package(plat, libfile, version, sdp=None):
 
 if __name__ == "__main__":
     if len(sys.argv) < 4:
-        raise SystemExit("사용: python scripts/package.py <windows-x64|linux-x64> <라이브러리 파일> <버전> [sdp 실행 파일]")
+        raise SystemExit("사용: python scripts/package.py <windows-x64|linux-x64|macos-arm64> <라이브러리 파일> <버전> [sdp 실행 파일]")
     package(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else None)

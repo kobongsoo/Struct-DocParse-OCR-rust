@@ -18,8 +18,9 @@ SimpleRAG Rust 판의 `docmodel` · `ocr` · `pdfium` · 폴백 추출기를 로
 |---|---|
 | `struct_docparse-<버전>-<커밋>-windows-x64.zip` | Windows 10/11 64비트 |
 | `struct_docparse-<버전>-<커밋>-linux-x64.tgz` | 리눅스 x86_64 (glibc 2.17 이상, OCR 은 glibc 2.27 이상) |
+| `struct_docparse-<버전>-<커밋>-macos-arm64.tgz` | macOS Apple Silicon (macOS 14 이상 — onnxruntime 1.29.0 기준) · [bong][2026-11-30] 추가 |
 
-풀면 `lib/` 에 라이브러리(`struct_docparse.dll` · `libstruct_docparse.so`) · 시험 CLI(`sdp`) · pdfium · onnxruntime · OCR 모델이 함께 있다.
+풀면 `lib/` 에 라이브러리(`struct_docparse.dll` · `libstruct_docparse.so` · `libstruct_docparse.dylib`) · 시험 CLI(`sdp`) · pdfium · onnxruntime · OCR 모델이 함께 있다.
 라이브러리가 **자기 옆 폴더**에서 런타임과 모델을 찾으므로 `lib/` 폴더째 둔다. 그 밖에 `include/`(C 헤더) · `bindings/` · `examples/` · `doc/`(설명서) · `licenses/`.
 
 ```bash
@@ -121,6 +122,23 @@ cp third_party/pdfium/linux-x64/libpdfium.so third_party/onnxruntime/linux-x64/*
 mkdir -p target/release/models/ocr && cp models/ocr/* target/release/models/ocr/
 target/release/sdp parse tests/samples/보고서_예시.docx
 ```
+
+## 빌드 (macOS Apple Silicon) — [bong][2026-11-30] 추가
+
+macOS 런타임(`third_party/pdfium/macos-arm64/libpdfium.dylib` · `third_party/onnxruntime/macos-arm64/libonnxruntime.dylib`)도 저장소에 들어 있다. 출처 · 해시는 `third_party/README.md`.
+
+```bash
+cargo build --release -p sdp-ffi -p sdp-cli      # → target/release/libstruct_docparse.dylib · sdp
+cp third_party/pdfium/macos-arm64/libpdfium.dylib third_party/onnxruntime/macos-arm64/libonnxruntime.dylib target/release/
+mkdir -p target/release/models/ocr && cp models/ocr/* target/release/models/ocr/
+target/release/sdp parse tests/samples/보고서_예시.docx
+# 묶음(macOS 에서만 — 설치 이름을 @rpath 로 바꾸고 ad-hoc 서명을 다시 붙인다)
+python3 scripts/package.py macos-arm64 target/release/libstruct_docparse.dylib <버전>+<커밋> target/release/sdp
+```
+
+- 묶음 안 `libstruct_docparse.dylib` 의 설치 이름은 `@rpath/libstruct_docparse.dylib` 다. C/C++ 에서 링크할 때 `-L<lib> -lstruct_docparse -Wl,-rpath,<lib>` 를 준다. Python(ctypes) · Java(JNA) · Rust(libloading) 처럼 경로로 여는 쪽은 그대로 쓴다.
+- 브라우저로 받은 tgz 는 macOS 격리 표시가 붙어 적재가 막힐 수 있다. 그때는 `xattr -dr com.apple.quarantine <푼 폴더>` 를 한 번 실행한다.
+- 서명은 ad-hoc 이다(인증서 서명 · 공증 아님). 회사 배포에서 Gatekeeper 정책이 엄하면 Developer ID 서명이 따로 필요하다.
 
 **Windows 에서 빌드서버로** (Git Bash · PuTTY plink/pscp):
 

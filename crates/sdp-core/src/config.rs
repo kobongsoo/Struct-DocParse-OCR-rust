@@ -115,9 +115,27 @@ impl Default for Options {
 
 static OPTS: RwLock<Option<Arc<Options>>> = RwLock::new(None);
 
-// 운영체제별 런타임 라이브러리 파일 이름 (Windows .dll / 리눅스 lib*.so)
-pub const PDFIUM_LIB: &str = if cfg!(windows) { "pdfium.dll" } else { "libpdfium.so" };
-pub const ORT_LIB: &str = if cfg!(windows) { "onnxruntime.dll" } else { "libonnxruntime.so" };
+// 운영체제별 런타임 라이브러리 파일 이름 (Windows .dll / 리눅스 lib*.so / macOS lib*.dylib)
+// [bong][2026-11-30] macOS 는 libpdfium.dylib 를 찾도록 추가.
+// => 전에는 macOS 에서도 libpdfium.so 를 찾아서 PDF 가 모두 -3(적재 실패)으로 끝났다.
+// => 파일은 third_party/pdfium/macos-arm64/libpdfium.dylib (pypdfium2 5.13.0 휠, pdfium-binaries chromium/7999 — Windows 와 같은 빌드)
+pub const PDFIUM_LIB: &str = if cfg!(windows) {
+    "pdfium.dll" // Windows
+} else if cfg!(target_os = "macos") {
+    "libpdfium.dylib" // [bong][2026-11-30] macOS (Apple Silicon)
+} else {
+    "libpdfium.so" // 리눅스
+};
+// [bong][2026-11-30] macOS 는 libonnxruntime.dylib 를 찾도록 추가.
+// => 전에는 macOS 에서도 libonnxruntime.so 를 찾아서 OCR 이 꺼진 것처럼 동작했다.
+// => 파일은 third_party/onnxruntime/macos-arm64/libonnxruntime.dylib (PyPI onnxruntime 1.29.0 macOS arm64 휠 — Windows 와 같은 판)
+pub const ORT_LIB: &str = if cfg!(windows) {
+    "onnxruntime.dll" // Windows
+} else if cfg!(target_os = "macos") {
+    "libonnxruntime.dylib" // [bong][2026-11-30] macOS (Apple Silicon)
+} else {
+    "libonnxruntime.so" // 리눅스
+};
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
