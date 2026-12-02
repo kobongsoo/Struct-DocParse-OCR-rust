@@ -321,6 +321,79 @@ fn has_wrap_below(lines: &[LineIn], unit: &Unit, styles: &DocStyles) -> bool {
     false
 }
 
+//==============================================================
+// [bong][2026-12-02] 저자 · 소속 줄 알아보기
+//=> 논문 첫 쪽의 굵은 저자 이름(`Illia Polosukhin∗‡`) · 소속(`Google AI Language`)이 단독 굵은 줄이라 제목으로 잡히던 것
+//   (영문 정답지 att_p1 · bert_p1). 저자 묶음은 바로 아래 1~2줄 안에 이메일이 오고, 그 이메일(이름 · 도메인)에
+//   저자 이름이나 소속 낱말이 들어 있다 — `illia.polosukhin@gmail.com`, `{jacobdevlin,…}@google.com`.
+//   `Contact Us` 밑의 `info@agency.gov` 같은 진짜 제목은 이메일에 제목 낱말이 없어 해당하지 않는다.
+//==============================================================
+static EMAIL: Lazy<Regex> = Lazy::new(|| Regex::new(r"[A-Za-z0-9._%+\-{},]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}").unwrap());
+const AUTHOR_LOOKAHEAD: usize = 2;        // 아래로 볼 글 줄 수
+const AUTHOR_GAP: f64 = 2.0;              // 아래 줄과의 빈틈이 줄 높이의 이 배 이하일 때만(같은 묶음)
+const AUTHOR_WORD_MIN: usize = 4;         // 이메일과 맞춰 볼 낱말 최소 길이(`of` · `AI` 같은 짧은 낱말 제외)
+
+//------------------------------------------------------------------
+// 저자 · 소속 줄인지
+// -in : lines = 판정 줄 / unit = 후보 덩어리
+// -out: true = 바로 아래 묶음 이메일에 이 덩어리의 낱말이 들어 있음
+//------------------------------------------------------------------
+fn is_author_line(lines: &[LineIn], unit: &Unit) -> bool {
+    // 1) 후보 낱말(4글자↑ 로마자, 소문자)
+    let mut words: Vec<String> = vec![];
+    for word in unit.text.split(|c: char| !c.is_ascii_alphabetic()) {
+        if word.len() >= AUTHOR_WORD_MIN {
+            words.push(word.to_lowercase());
+        }
+    }
+    if words.is_empty() {
+        return false;
+    }
+    let last_pos = *unit.lines.last().unwrap();
+    let me = &lines[last_pos];
+    let my_style = match &me.style {
+        Some(s) => s,
+        None => return false,
+    };
+    // 2) 아래 글 줄 AUTHOR_LOOKAHEAD 개까지 — 같은 쪽 · 아래쪽 · 가까움
+    let mut seen: usize = 0;
+    let mut prev_bottom = my_style.bottom;
+    for next in lines.iter().skip(last_pos + 1) {
+        if next.page != me.page || next.skip {
+            return false;
+        }
+        if next.text.is_empty() {
+            continue;
+        }
+        let next_style = match &next.style {
+            Some(s) => s,
+            None => return false,
+        };
+        let gap = (prev_bottom - next_style.top) as f64; // 위 줄 아래 ↔ 이 줄 위 (PDF 좌표, 아래로 갈수록 작다)
+        let is_below = next_style.top <= my_style.top;
+        let is_close = gap <= my_style.height as f64 * AUTHOR_GAP;
+        if !is_below || !is_close {
+            return false;
+        }
+        // 3) 이 줄에 이메일이 있고, 그 이메일에 후보 낱말이 들어 있으면 저자 · 소속
+        for found in EMAIL.find_iter(&next.text) {
+            let email = found.as_str().to_lowercase();
+            for word in &words {
+                if email.contains(word.as_str()) {
+                    return true;
+                }
+            }
+        }
+        seen += 1;
+        if seen >= AUTHOR_LOOKAHEAD {
+            return false;
+        }
+        prev_bottom = next_style.bottom;
+    }
+    false
+}
+//==============================================================
+
 // [bong][2026-12-02] 쪽마다 '쪽 번호로 끝나는 줄' 수 — 점선 없는 목차 쪽 알아보기용
 fn page_ref_counts(lines: &[LineIn]) -> HashMap<i64, usize> {
     let mut counts: HashMap<i64, usize> = HashMap::new();
@@ -489,6 +562,15 @@ pub fn plan(lines: &[LineIn], outline: &[OutlineItem]) -> Plan {
         }
         // 3-3) 한 줄에 다른 글이 나란히 있으면(상자 줄 · 표 행 · 범례) 제목 · 캡션이 아니다
         if shares_row(lines, unit, &styles) {
+            debug_line(first, &unit.text, -100);
+            continue;
+        }
+        // 3-3-1) [bong][2026-12-02] 저자 · 소속 줄 — 바로 아래 이메일에 이 줄의 낱말이 들어 있으면 제목이 아니다
+        if is_author_line(lines, unit) {
+            // [디버그] SDP_DEBUG_HEADING 이 있으면 저자 줄로 뺀 것을 표준 오류로(영향 범위 확인용)
+            if std::env::var_os("SDP_DEBUG_HEADING").is_some() {
+                eprintln!("AUTHOR p{} {}", first.page, unit.text);
+            }
             debug_line(first, &unit.text, -100);
             continue;
         }
@@ -1258,6 +1340,17 @@ mod tests {
     }
 
     // 번호 사다리 — 각 단의 순위
+    // [bong][2026-12-02] 바로 아래 이메일에 이름 · 소속 낱말이 있으면 저자 줄, 제목 낱말이 없으면(연락처 제목) 아님
+    #[test]
+    fn author_line_by_email_below() {
+        let author = vec![line(1, 0, "Illia Polosukhin", 10.0, true, 700.0), line(1, 1, "illia.polosukhin@gmail.com", 10.0, false, 688.0)];
+        let unit = Unit { lines: vec![0], text: "Illia Polosukhin".to_string() };
+        assert!(is_author_line(&author, &unit));
+        let contact = vec![line(1, 0, "Contact Us", 10.0, true, 700.0), line(1, 1, "info@agency.gov", 10.0, false, 688.0)];
+        let unit = Unit { lines: vec![0], text: "Contact Us".to_string() };
+        assert!(!is_author_line(&contact, &unit));
+    }
+
     // [bong][2026-12-02] 여러 단 번호는 단이 늘수록 열쇠가 커진다(더 깊은 수준)
     #[test]
     fn ladder_key_deeper_numbers() {
