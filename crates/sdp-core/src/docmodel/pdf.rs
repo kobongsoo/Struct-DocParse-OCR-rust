@@ -219,7 +219,11 @@ pub fn extract_keep(path: &str, title: &str, keep: Option<&dyn Fn(usize, usize) 
         let no = pi as i64 + 1;
         // 본문 밖 글은 글자층 줄 다음 · OCR 줄 앞에 한 번 넣는다
         let mut extra_done = false;
-        for (j, ln) in lines.iter().enumerate() {
+        // [bong][2026-12-02] 줄 읽기 순서 — 줄 모양을 읽었으면 배치(XY 자르기)로 다시 놓는다(pdf.reading_order).
+        //   OCR 줄은 지금처럼 글자층 줄 뒤에 원래 순서로. 표 · 상자 블록은 자기 줄 자리를 따라간다
+        let seq = page_line_order(&raw_pages[pi], lines.len(), ocr_from[pi], use_style && crate::config::cfg().pdf_reading_order);
+        for j in seq {
+            let ln = &lines[j];
             if j == ocr_from[pi] && !extra_done {
                 push_extras(&mut doc.blocks, &extras[pi], no);
                 extra_done = true;
@@ -284,6 +288,34 @@ pub fn extract_keep(path: &str, title: &str, keep: Option<&dyn Fn(usize, usize) 
         }
     }
     Ok(doc)
+}
+
+//------------------------------------------------------------------
+// [bong][2026-12-02] 쪽 안 줄 순서 — 글자층 줄은 배치 순서(pdflayout), OCR 줄은 그 뒤 원래 순서
+// -in: p = pdfium 쪽 결과(lines = 줄 모양) / n_lines = 줄 수(OCR 줄 포함) / ocr_from = OCR 줄 시작 번호
+// -in: enabled = 배치 순서를 쓸지(끄면 0..n_lines 그대로)
+// -out: 줄 번호 순서
+//------------------------------------------------------------------
+fn page_line_order(p: &crate::pdfium::PageText, n_lines: usize, ocr_from: usize, enabled: bool) -> Vec<usize> {
+    let text_lines = ocr_from.min(n_lines);
+    if !enabled || p.lines.is_empty() {
+        return (0..n_lines).collect();
+    }
+    // 1) 글자층 줄 상자 — 모양 없는 줄(빈 줄)은 None
+    let mut boxes: Vec<Option<super::pdflayout::LineBox>> = Vec::with_capacity(text_lines);
+    for j in 0..text_lines {
+        let b = p.lines.get(j).cloned().flatten().map(|s| super::pdflayout::LineBox {
+            x0: s.x0 as f64,
+            x1: s.x1 as f64,
+            top: s.top as f64,
+            bottom: s.bottom as f64,
+        });
+        boxes.push(b);
+    }
+    // 2) 배치 순서 + OCR 줄
+    let mut seq = super::pdflayout::order_lines(&boxes);
+    seq.extend(text_lines..n_lines);
+    seq
 }
 
 //------------------------------------------------------------------

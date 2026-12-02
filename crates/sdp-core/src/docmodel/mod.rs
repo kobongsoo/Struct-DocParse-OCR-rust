@@ -15,6 +15,7 @@ pub mod hwpx;
 pub mod ooxml;
 pub mod pdf;
 pub mod pdfheading;
+pub mod pdflayout;
 pub mod pdforder;
 pub mod pdftable;
 pub mod postprocess;

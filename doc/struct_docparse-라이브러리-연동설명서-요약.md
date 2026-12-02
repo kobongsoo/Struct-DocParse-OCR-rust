@@ -78,6 +78,7 @@ struct_docparse-<버전>-{windows-x64|linux-x64|macos-arm64}/   ← [bong][2026-
 | `ocr.orient` (0.1.1~) | true | 누운 · 뒤집힌 스캔 쪽 방향 보정 |
 | `ocr.orient_flip` (0.1.1~) | false | 바로 선 쪽도 180° 뒤집힘 확인 (쪽마다 0.02~0.31초 추가) |
 | `pdf.tables` | true | PDF 테두리 표 검출 |
+| `pdf.reading_order` (0.6.0~ 예정) | true | PDF 쪽 안 줄을 배치 순서로(2단은 왼쪽 단 먼저 · 캡션 · 각주 제자리) — 제목 판정 `"style"` 일 때 ([bong][2026-12-02]) |
 | `pdf.borderless_tables` (0.6.0~ 예정) | true | 선을 긋지 않은 표를 글 배치(세로 빈 띠)로 찾기 ([bong][2026-12-02]) |
 | `pdf.boxes` (0.6.0~ 예정) | true | PDF 테두리 상자(표가 아닌 1열 틀 — 단계 상자 · 글 상자)를 문단 블록 하나로 묶기(줄 사이 `\n`). 한 줄짜리 넓은 제목 띠는 `caption` ([bong][2026-12-02]) |
 | `pdf.infer_headings` | "style" (0.6.0~ 예정 — 0.5.1 까지 false) | PDF 제목 판정. `"style"` = 글자 모양 + 번호 사다리 점수제 · 그림/표 제목은 `caption`, `"size"`(또는 `true`) = 옛 글자 크기 규칙, `false` = 끔 ([bong][2026-12-02]) |
