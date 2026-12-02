@@ -27,6 +27,8 @@ use crate::pyutil;
 //------------------------------------------------------------------
 const HEAD_MAX_CHARS: usize = 60;        // 이보다 긴 덩어리는 제목이 아님
 const SHORT_CHARS: usize = 40;           // 이 이하면 짧은 줄 가점
+const HEAD_MAX_DISTINCT: usize = 100;    // [bong][2026-12-02] 본문보다 크거나 굵은 덩어리는 이 길이까지 제목 가능(두세 줄로 꺾인 긴 제목, dev 058 · 085)
+const SHORT_LABEL_WORDS: usize = 3;      // [bong][2026-12-02] 낱말이 이 이하인 줄은 끝 마침표로 감점하지 않는다(`CHAPTER 7.`, dev 153)
 const SCORE_MIN: i32 = 3;                // 점수가 이 이상이면 제목
 const STYLE_BIG: f64 = 1.05;             // 본문 높이의 이 배 이상이면 "큼"
 const STYLE_HUGE: f64 = 1.25;            // 본문 높이의 이 배 이상이면 표지 · 장 제목 크기
@@ -34,7 +36,8 @@ const STYLE_HEADLIKE: f64 = 0.7;         // 스타일 줄 중 '짧고 문장 끝
 const STYLE_MAX_SHARE: f64 = 0.15;       // 문서 줄의 이 비율을 넘는 스타일은 본문 변형 — 후보 아님
 const STYLE_RARE_SHARE: f64 = 0.03;      // 글자 수 비율이 이 이하면 드문 스타일
 const GAP_ALONE: f64 = 0.8;              // 위 간격이 본문 높이의 이 배 이상이면 단독 줄
-const MERGE_GAP: f64 = 0.6;              // 줄 사이 빈틈이 그 줄 높이의 이 배 이하면 같은 덩어리로 이음
+const MERGE_GAP: f64 = 0.9;              // 줄 사이 빈틈이 그 줄 높이의 이 배 이하면 같은 덩어리로 이음
+                                         // => [bong][2026-12-02] 0.6 → 0.9: 행간 넓은 굵은 제목의 둘째 줄이 떨어지던 것(dev 058)
 const MAX_MERGE_LINES: usize = 4;        // 덩어리 하나에 이을 최대 줄 수(제목 · 캡션은 길지 않다)
 const MIN_OUTLINE: usize = 3;            // 책갈피가 이 이상이면 책갈피 제목을 먼저 쓴다
 const MAX_DIGIT_SHARE: f64 = 0.5;        // 숫자가 이 비율 이상인 줄은 제목 아님(표 안 숫자 등)
@@ -44,11 +47,14 @@ const SAME_ROW_OVERLAP: f64 = 0.5;       // 다른 줄과 세로로 이 비율 �
 const UNNUMBERED_MIN: f64 = 0.98;        // 번호 없는 제목은 번호 제목 중 가장 작은 높이의 이 배 이상이어야(아니면 그림 · 표 제목 → caption)
 const NUMBERED_SYSTEM: usize = 5;        // 번호 제목이 이만큼 있으면 '번호 체계 문서' — 번호 없는 줄은 번호 제목보다 커야 제목
 const HEIGHT_BIN: f64 = 1.04;            // 높이가 이 배 안이면 같은 크기로 묶는다(글자마다 0.1~0.3pt 흔들림)
-const MIN_BODY_RATIO: f64 = 0.9;         // 본문보다 이 배 이상 작으면(각주 · 출처) 제목 아님
-                                         // => [bong][2026-12-02] 0.95 → 0.9: 영문 대문자만 쓴 줄은 대문자 높이로 재여 솟은 소문자가 섞인
-                                         //    본문 줄보다 5% 안팎 작게 나와 굵은 대문자 제목(`IMPLEMENTATION`)이 빠졌다(dev 092 · 154). 각주는 0.8배 안팎
+const MIN_BODY_RATIO: f64 = 0.95;        // 본문보다 이 배 이상 작으면(각주 · 출처) 제목 아님
+const MIN_BODY_RATIO_BOLD: f64 = 0.9;    // [bong][2026-12-02] 굵은 줄은 0.9 — 영문 대문자만 쓴 줄은 대문자 높이로 재여 솟은 소문자가 섞인
+                                         //    본문 줄보다 5% 안팎 작게 나와 굵은 대문자 제목(`IMPLEMENTATION`)이 빠졌다(dev 092 · 154).
+                                         //    보통 굵기는 0.95 그대로 — 0.9 로 낮추면 국내 보고서 각주(`15) 특허출원 후 …`, 본문의 0.93배)가 제목이 됐다
 const MAX_FIRST_WORD: usize = 8;         // 번호 없는 후보가 같은 첫 낱말로 이만큼 시작하면 칸 이름(정의표) — 제목 · 캡션 아님
 const MAX_PLAIN_LEVEL: i64 = 6;          // 번호 없는 제목을 높이로 나눌 때 최대 단(MD 6단)
+const MERGE_HEIGHT: f64 = 0.15;          // [bong][2026-12-02] 여러 줄 덩어리로 이을 때 허용하는 높이 차(줄마다 잴 글자가 달라 흔들림)
+const SPARSE_RATIO: f64 = 1.5;           // [bong][2026-12-02] 줄 폭 ÷ 글자 수가 줄 높이의 이 배를 넘으면 좌우로 흩어진 줄(머리말 · 꼬리말)
 const SAME_HEIGHT: f64 = 0.05;           // 두 줄 높이 차가 큰 쪽의 이 비율 이하면 같은 크기(이웃 줄 비교용)
 const WRAP_GAP: f64 = 1.0;               // 꺾인 줄 알아보기 — 줄 사이 빈틈이 줄 높이의 이 배 이하(행간 넓은 문서 대비)
 const MIN_WORD_SHARE: f64 = 0.4;         // 글자 · 숫자 비율이 이보다 낮으면(`(개) (%) (%)` 단위 행) 제목 아님
@@ -120,7 +126,8 @@ pub struct Plan {
 //------------------------------------------------------------------
 static LADDER: Lazy<Vec<(i64, Regex)>> = Lazy::new(|| {
     vec![
-        (1, Regex::new(r"^(?:[IVX]+\.|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]\.?|제\s*\d+\s*[장편부]|Chapter\s+\d+)\s*\S").unwrap()),
+        // [bong][2026-12-02] `CHAPTER 7.` 처럼 대문자 장 표기도(대소문자 무시)
+        (1, Regex::new(r"^(?:[IVX]+\.|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]\.?|제\s*\d+\s*[장편부]|(?i:chapter)\s+\d+)\s*\S?").unwrap()),
         (2, Regex::new(r"^(?:\d{1,2}\.|0\d)\s+\S").unwrap()),               // 1. 개요 · 06 추정 (0 채운 장 번호)
         // [bong][2026-12-02] 점 없는 장 번호 + 대문자 낱말(영문 논문 `5 Conclusion`) — 3자리(쪽 번호 머리말 `314 Yarrow`)는 아님
         (2, Regex::new(r"^[1-9]\d?\s+[A-Z][A-Za-z]").unwrap()),
@@ -197,6 +204,19 @@ fn many_numbers(text: &str) -> bool {
         }
     }
     count >= MAX_NUMBER_TOKENS
+}
+
+// [bong][2026-12-02] 줄 안 문장 경계 — 소문자 · 한글 뒤 마침표 + 공백 + 대문자 · 한글 (약어 `COMPANY. LP` 같은 대문자 뒤는 아님)
+// => 마침표 앞이 영문 3글자↑ 또는 한글 2글자↑ 일 때만 — `vs. Digital` · `et al. The` 같은 짧은 약어는 아님
+static SENTENCE_INSIDE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:[a-z]{3}|[가-힣]{2})\.\s+[A-Z가-힣][a-z가-힣]").unwrap());
+
+// [bong][2026-12-02] 낱말다운 글이 있는지 — 3글자↑ 로마자 낱말, 또는 한글 · 한자 하나 이상
+fn has_word(text: &str) -> bool {
+    let has_cjk = text.chars().any(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c) || ('\u{4e00}'..='\u{9fff}').contains(&c));
+    if has_cjk {
+        return true;
+    }
+    text.split(|c: char| !c.is_alphabetic()).any(|w| w.chars().count() >= 3)
 }
 
 // 기호 줄인지 — 글자 · 숫자가 잉크의 MIN_WORD_SHARE 미만(`(개) (%) (%)` 표 단위 행)
@@ -869,7 +889,11 @@ fn continues(upper: &LineIn, lower: &LineIn, styles: &DocStyles) -> bool {
         _ => return false,
     };
     // 1) 같은 스타일 · 본문 스타일 아님
-    let same_style = styles.same(upper_style, lower_style);
+    // [bong][2026-12-02] 굵기 · 글꼴이 같고 높이 차 MERGE_HEIGHT 안이면 같은 덩어리(첫 줄 17.8 · 둘째 줄 18.9 같은 흔들림, dev 085)
+    let ha = upper_style.height as f64;
+    let hb = lower_style.height as f64;
+    let close_height = (ha - hb).abs() <= ha.max(hb) * MERGE_HEIGHT;
+    let same_style = upper_style.bold == lower_style.bold && upper_style.font == lower_style.font && close_height;
     let is_body = styles.is_body(upper_style);
     if !same_style || is_body {
         return false;
@@ -900,7 +924,15 @@ fn score_unit(lines: &[LineIn], units: &[Unit], unit_no: usize, styles: &DocStyl
 
     // 1) 제외 — 너무 김 · 글머리 · 숫자 위주 · 목차 줄 · 글자 없음 · 기호 위주
     let has_letter = text.chars().any(|c| c.is_alphabetic());
-    if n > HEAD_MAX_CHARS || BULLET.is_match(text) || mostly_digits(text) || TOC_LINE.is_match(text) || !has_letter {
+    // [bong][2026-12-02] 실제로 본문보다 크거나 굵은 여러 줄 덩어리만 HEAD_MAX_DISTINCT 까지
+    //   => '제목 스타일 후보'라는 것만으로 늘리면 국내 보고서 두 줄 각주(`13) 특허출원 후 …`)가 제목이 됐다
+    let distinct_unit = first.style.as_ref().map(|st| {
+        let bigger = st.height as f64 >= styles.body_height * STYLE_BIG;
+        let bolder = st.bold == Some(true) && !styles.body_bold;
+        bigger || bolder
+    }).unwrap_or(false);
+    let too_long = if distinct_unit && unit.lines.len() > 1 { n > HEAD_MAX_DISTINCT } else { n > HEAD_MAX_CHARS };
+    if too_long || BULLET.is_match(text) || mostly_digits(text) || TOC_LINE.is_match(text) || !has_letter {
         return i32::MIN;
     }
     if mostly_symbols(text) || many_numbers(text) {
@@ -908,6 +940,14 @@ fn score_unit(lines: &[LineIn], units: &[Unit], unit_no: usize, styles: &DocStyl
     }
     if VERB_END.is_match(text) {
         return i32::MIN; // [bong][2026-12-02] 서술로 끝나는 줄(일러두기 `… 유의해야 합니다.`)
+    }
+    // [bong][2026-12-02] 줄 안에서 문장이 끝나고 다음 문장이 이어짐(`… datasets. We …`) — 굵은 머리말로 시작한 문단 · 문단 줄
+    if SENTENCE_INSIDE.is_match(text) {
+        return i32::MIN;
+    }
+    // [bong][2026-12-02] 낱말다운 글이 없음(수식 `f(x + h) − f(x)`) — 3글자↑ 낱말이나 한글 · 한자가 있어야
+    if !has_word(text) {
+        return i32::MIN;
     }
     // [bong][2026-12-02] 한 줄짜리인데 바로 아래 같은 모양 줄이 붙어 이어지면 꺾인 문장의 첫 줄
     //    => 일러두기 `1. 본 보고서의 내용을 … 과학기술정보통신부와` / `한국인터넷진흥원의 자료임을 밝혀야 합니다.`
@@ -921,7 +961,17 @@ fn score_unit(lines: &[LineIn], units: &[Unit], unit_no: usize, styles: &DocStyl
     }
     // 3) [bong][2026-12-02] 모양으로 거르기 — 본문보다 작은 줄(각주 `17) …`), 본문 모양의 긴 번호 줄 · 기호 줄
     if let Some(style) = &first.style {
-        let is_small = (style.height as f64) < styles.body_height * MIN_BODY_RATIO;
+        // 좌우로 흩어진 줄(왼쪽 글 · 오른쪽 글 사이가 크게 빈 머리말 `MOHAVE COMMUNITY COLLEGE      BIO181`, dev 115 · 122 …)
+        let width = (style.x1 - style.x0) as f64;
+        let words = text.split_whitespace().count();
+        let is_sparse = unit.lines.len() == 1 && words >= 2 && width / n.max(1) as f64 > style.height as f64 * SPARSE_RATIO;
+        if is_sparse {
+            return i32::MIN;
+        }
+        // 굵은 줄 완화는 본문보다 굵을 때만 — 본문까지 굵은 문서(국내 통합보고서)에서는 각주도 굵어 완화하면 각주가 제목이 됐다
+        let bolder_than_body = style.bold == Some(true) && !styles.body_bold;
+        let small_ratio = if bolder_than_body { MIN_BODY_RATIO_BOLD } else { MIN_BODY_RATIO };
+        let is_small = (style.height as f64) < styles.body_height * small_ratio;
         if is_small {
             return i32::MIN;
         }
@@ -945,10 +995,12 @@ fn score_unit(lines: &[LineIn], units: &[Unit], unit_no: usize, styles: &DocStyl
     // 문장 끝 감점 — [bong][2026-12-02] 본문보다 확연히 큰 글(STYLE_HUGE↑)은 끝 마침표만으로 깎지 않는다
     //   => 큰 그림 제목형 제목(`Humanity's Home Base.`, dev 173). 서술 끝(다 · 합니다)은 위에서 이미 뺐다
     let is_huge_line = first.style.as_ref().map(|st| st.height as f64 >= styles.body_height * STYLE_HUGE).unwrap_or(false);
-    if SENTENCE_END.is_match(text) && !is_huge_line {
+    let is_short_label = text.split_whitespace().count() <= SHORT_LABEL_WORDS;
+    if SENTENCE_END.is_match(text) && !is_huge_line && !is_short_label {
         score -= 3;
     }
-    if unit.lines.len() >= 3 {
+    // 여러 줄 감점 — [bong][2026-12-02] 본문보다 확연히 큰 덩어리(표지 · 장 제목)는 깎지 않는다
+    if unit.lines.len() >= 3 && !is_huge_line {
         score -= 2;
     }
 
@@ -1159,8 +1211,11 @@ mod tests {
     use super::*;
 
     // 시험용 줄 — 높이 · 굵기 · 위쪽 y (줄 높이 = height, 아래 = top - height)
+    // [bong][2026-12-02] 줄 폭은 글 길이에 맞춘다(글자당 줄 높이의 0.9배) — 실제 문서처럼, '흩어진 줄' 규칙에 걸리지 않게
     fn line(page: i64, idx: usize, text: &str, height: f32, bold: bool, top: f32) -> LineIn {
-        let style = LineStyle { height, bold: Some(bold), font: if bold { 2 } else { 1 }, x0: 50.0, x1: 500.0, top, bottom: top - height };
+        let n = text.chars().filter(|c| !c.is_whitespace()).count() as f32;
+        let x1 = (50.0 + n * height * 0.9).min(545.0);
+        let style = LineStyle { height, bold: Some(bold), font: if bold { 2 } else { 1 }, x0: 50.0, x1, top, bottom: top - height };
         LineIn { page, idx, text: text.to_string(), style: Some(style), skip: false }
     }
 
@@ -1184,6 +1239,7 @@ mod tests {
         assert_eq!(ladder_rank("4.3.2 Alignment Tuning"), Some(3));
         assert_eq!(ladder_rank("5 Conclusion"), Some(2));
         assert_eq!(ladder_rank("314 Yarrow"), None);
+        assert_eq!(ladder_rank("CHAPTER 7."), Some(1));
         assert_eq!(ladder_rank("가. 시장 분석"), Some(4));
         assert_eq!(ladder_rank("1) 정의"), Some(5));
         assert_eq!(ladder_rank("(2) 생태계 기술동향"), Some(7));
@@ -1320,5 +1376,26 @@ mod tests {
         assert_eq!(plan.roles.get(&(1, 0)), Some(&Role::Heading(1)));
         assert_eq!(plan.roles.get(&(1, 7)), Some(&Role::Heading(2)));
         assert_eq!(plan.roles.get(&(2, 0)), Some(&Role::Heading(2)));
+    }
+
+    // [bong][2026-12-02] 줄 안 문장 경계 · 수식 줄 · 낱말 판정
+    #[test]
+    fn sentence_inside_and_formula_lines() {
+        assert!(SENTENCE_INSIDE.is_match("Ablation on the training datasets. We ablate"));
+        assert!(!SENTENCE_INSIDE.is_match("◎ HEWLEFT-PACKARD DEVELOPMENT COMPANY. LP."));
+        assert!(!SENTENCE_INSIDE.is_match("Print vs. Digital"));
+        assert!(!has_word("f(x + h) − f(x)"));
+        assert!(has_word("4 Results"));
+        assert!(has_word("가. 정의"));
+    }
+
+    // [bong][2026-12-02] 좌우로 흩어진 줄(머리말)은 제목이 아니다
+    #[test]
+    fn sparse_header_line_is_not_heading() {
+        let mut lines = vec![LineIn { page: 1, idx: 0, text: "MOHAVE COLLEGE BIO181".into(),
+            style: Some(LineStyle { height: 10.0, bold: Some(true), font: 2, x0: 80.0, x1: 539.0, top: 760.0, bottom: 750.0 }), skip: false }];
+        lines.extend(body_lines(1, 1, 8, 700.0));
+        let plan = plan(&lines, &[]);
+        assert!(plan.roles.get(&(1, 0)).is_none());
     }
 }
