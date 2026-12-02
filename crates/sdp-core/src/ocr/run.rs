@@ -115,7 +115,7 @@ pub fn ocr_pages(path: &str, pages: Option<Vec<usize>>, progress: &mut dyn FnMut
 // -out: error = PDF 열기 실패면 Err("OCRError: …")
 //------------------------------------------------------------------
 pub fn pdf_scan_pages(path: &str) -> Result<Vec<usize>, String> {
-    let (raw, _) = crate::pdfium::read_pages_keep(path, false, false, None, |_, _| true).map_err(|e| format!("OCRError: {}", e))?;
+    let (raw, _) = crate::pdfium::read_pages_keep(path, false, false, false, None, |_, _| true).map_err(|e| format!("OCRError: {}", e))?;
     Ok(super::pdf_ocr_pages(&raw).0.into_iter().map(|i| i + 1).collect())
 }
 

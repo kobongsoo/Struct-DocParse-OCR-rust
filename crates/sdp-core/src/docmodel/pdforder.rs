@@ -411,6 +411,150 @@ fn glyph_center(glyphs: &[Option<Glyph>], pos: usize) -> (f64, f64) {
     }
 }
 
+//==============================================================
+// [bong][2026-12-02] 줄 모양(제목 판정 v2 용) — 새 글의 줄마다 잉크 글자 범위 · 높이 · 표본 글자
+//==============================================================
+
+//------------------------------------------------------------------
+// 줄 하나의 모양 (pdfium 쪽 좌표, y 는 위로 증가)
+// -필드: height  = 한글 글자 상자 높이 중앙값(pt) — 글꼴 크기 대신 쓴다
+//                  (FPDFText_GetFontSize 는 행렬 배율 때문에 125 · 175 처럼 나오는 문서가 있다)
+//                  => 한글이 없으면 대문자 · 숫자 · 솟은 소문자(bdfhklt), 그것도 없으면 잉크 글자 전체의 중앙값.
+//                     한글 줄에 섞인 숫자 · 영문(다른 글꼴, 키 작음)이 줄 높이를 흔들지 않게 한글을 먼저 본다
+// -필드: x0, x1, top, bottom = 잉크 글자 범위
+// -필드: samples = 글꼴을 물어볼 잉크 글자의 옛 위치(첫 · 가운데 · 끝, 최대 3개) — 한글이 있으면 한글 중에서
+//------------------------------------------------------------------
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineGeom {
+    pub height: f64,
+    pub x0: f64,
+    pub x1: f64,
+    pub top: f64,
+    pub bottom: f64,
+    pub samples: Vec<usize>,
+}
+
+// 한글 음절인지
+fn is_hangul(ch: char) -> bool {
+    ('\u{ac00}'..='\u{d7a3}').contains(&ch)
+}
+
+// 크기 재기 보조 글자인지 — 영문 대문자 · 숫자 · 위로 솟은 소문자(b d f h k l t — 대문자 높이와 비슷)
+// => [bong][2026-12-02] 영문 줄에서 x-높이 소문자(a c e …)까지 섞으면 대문자 없는 줄이 작게 재져 크기가 흔들렸다(Keysight)
+fn is_size_char(ch: char) -> bool {
+    ch.is_ascii_uppercase() || ch.is_ascii_digit() || "bdfhklt".contains(ch)
+}
+
+//------------------------------------------------------------------
+// 새 글(reorder_page 결과)의 줄마다 모양 재기
+//=> 줄 나누기는 docmodel::pdf::split_lines 와 같은 규칙(\r\n 은 하나, 홀로 \r · \n 도 하나)이라
+//   pdf.rs 의 줄 번호와 그대로 맞는다.
+//
+// -in: out    = reorder_page 결과
+// -in: glyphs = 옛 글 위치마다 글자 상자
+//
+// -out: 줄마다 Some(LineGeom) — 잉크 글자가 없는 줄은 None
+//------------------------------------------------------------------
+pub fn line_geoms(out: &[OutChar], glyphs: &[Option<Glyph>]) -> Vec<Option<LineGeom>> {
+    let mut result: Vec<Option<LineGeom>> = vec![];
+    let mut line_ink: Vec<Glyph> = vec![];   // 이 줄의 잉크 글자 상자
+    let mut line_src: Vec<usize> = vec![];   // 이 줄의 잉크 글자 옛 위치
+    let mut k: usize = 0;
+    while k < out.len() {
+        let ch = out[k].ch;
+        let is_break = ch == '\r' || ch == '\n';
+        if is_break {
+            // 줄 하나 끝 — 모양을 재서 넣는다
+            result.push(geom_of(&line_ink, &line_src));
+            line_ink.clear();
+            line_src.clear();
+            // \r\n 은 줄바꿈 하나
+            let is_crlf = ch == '\r' && k + 1 < out.len() && out[k + 1].ch == '\n';
+            if is_crlf {
+                k += 1;
+            }
+            k += 1;
+            continue;
+        }
+        // 잉크 글자만 모은다(공백 · 다시 만든 공백 · 상자 없는 글자 제외)
+        if let Some(old_pos) = out[k].src {
+            if !is_blank(ch) {
+                if let Some(glyph) = glyphs[old_pos] {
+                    line_ink.push(glyph);
+                    line_src.push(old_pos);
+                }
+            }
+        }
+        k += 1;
+    }
+    // 마지막 줄
+    result.push(geom_of(&line_ink, &line_src));
+    result
+}
+
+// 잉크 글자 목록 → 줄 모양 (없으면 None)
+fn geom_of(ink: &[Glyph], src: &[usize]) -> Option<LineGeom> {
+    if ink.is_empty() {
+        return None;
+    }
+    // 1) 높이 — 한글 → 대문자 · 숫자 → 잉크 전체 순으로 있는 것의 중앙값
+    let mut heights: Vec<f64> = vec![];
+    for glyph in ink {
+        if is_hangul(glyph.ch) {
+            heights.push(glyph.height());
+        }
+    }
+    if heights.is_empty() {
+        for glyph in ink {
+            if is_size_char(glyph.ch) {
+                heights.push(glyph.height());
+            }
+        }
+    }
+    if heights.is_empty() {
+        for glyph in ink {
+            heights.push(glyph.height());
+        }
+    }
+    heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let height = heights[heights.len() / 2];
+
+    // 2) 범위
+    let mut x0 = f64::MAX;
+    let mut x1 = f64::MIN;
+    let mut top = f64::MIN;
+    let mut bottom = f64::MAX;
+    for glyph in ink {
+        x0 = x0.min(glyph.l);
+        x1 = x1.max(glyph.r);
+        top = top.max(glyph.t);
+        bottom = bottom.min(glyph.b);
+    }
+
+    // 3) 표본 — 첫 · 가운데 · 끝 (같은 글자를 두 번 묻지 않게). 한글이 있으면 한글 글자 중에서 고른다
+    //    => 첫 글자가 숫자 · 영문(다른 글꼴)이면 줄 글꼴 열쇠가 본문과 달라져 '드문 스타일'로 보이던 것을 막는다
+    let mut pool: Vec<usize> = vec![];
+    for (glyph, old_pos) in ink.iter().zip(src) {
+        if is_hangul(glyph.ch) {
+            pool.push(*old_pos);
+        }
+    }
+    if pool.is_empty() {
+        pool = src.to_vec();
+    }
+    let mut samples: Vec<usize> = vec![pool[0]];
+    let middle = pool[pool.len() / 2];
+    let last = pool[pool.len() - 1];
+    if !samples.contains(&middle) {
+        samples.push(middle);
+    }
+    if !samples.contains(&last) {
+        samples.push(last);
+    }
+    Some(LineGeom { height, x0, x1, top, bottom, samples })
+}
+//==============================================================
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,5 +779,30 @@ mod tests {
         ]);
         let out = reorder_page(&text, &glyphs);
         assert_eq!(text_of(&out), "가가나");
+    }
+
+    // [bong][2026-12-02] 줄 모양 — 줄 번호는 \r\n 기준, 높이는 한글 중앙값(쉼표 · 소문자 · 숫자 무시), 빈 줄은 None
+    #[test]
+    fn line_geoms_follow_split_lines() {
+        let (text, glyphs) = page(vec![
+            ('가', g('가', 0.0, 10.0, 100.0)),  // 높이 10
+            (',', Some(Glyph { ch: ',', l: 10.0, r: 11.0, b: 99.0, t: 101.0, oy: 100.0, generated: false })),
+            ('a', Some(Glyph { ch: 'a', l: 12.0, r: 17.0, b: 99.0, t: 105.0, oy: 100.0, generated: false })),
+            ('1', g('1', 18.0, 5.0, 100.0)),
+            ('\r', None),
+            ('\n', None),
+            ('\r', None),
+            ('\n', None),
+            ('나', g('나', 50.0, 10.0, 80.0)),
+        ]);
+        let out = reorder_page(&text, &glyphs);
+        let geoms = line_geoms(&out, &glyphs);
+        assert_eq!(geoms.len(), 3);
+        let first = geoms[0].clone().unwrap();
+        assert_eq!(first.height, 10.0);
+        assert_eq!((first.x0, first.x1), (0.0, 23.0));
+        assert_eq!(first.samples, vec![0]); // 한글이 있으면 한글 글자만 표본(여기선 '가' 하나)
+        assert!(geoms[1].is_none());
+        assert_eq!(geoms[2].clone().unwrap().top, 89.0);
     }
 }

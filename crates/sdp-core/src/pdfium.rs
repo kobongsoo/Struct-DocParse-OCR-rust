@@ -46,6 +46,12 @@ struct Api {
     get_char_box: unsafe extern "C" fn(TextPage, i32, *mut f64, *mut f64, *mut f64, *mut f64) -> i32,
     get_char_origin: unsafe extern "C" fn(TextPage, i32, *mut f64, *mut f64) -> i32,
     is_generated: unsafe extern "C" fn(TextPage, i32) -> i32, // [bong][2026-12-02] pdfium 이 만든 글자인지(1=만듦, 0=실제, -1=오류)
+    // [bong][2026-12-02] 제목 판정 v2 — 글꼴 굵기 · 이름 · 표시, 책갈피 제목 · 쪽
+    font_weight: unsafe extern "C" fn(TextPage, i32) -> i32,                                // 100~900, 모르면 -1
+    font_info: unsafe extern "C" fn(TextPage, i32, *mut c_void, c_ulong, *mut i32) -> c_ulong, // 이름(UTF-8) + 표시(flags)
+    bm_get_title: unsafe extern "C" fn(*mut c_void, *mut c_void, c_ulong) -> c_ulong,       // 책갈피 제목(UTF-16LE)
+    bm_get_dest: unsafe extern "C" fn(Doc, *mut c_void) -> *mut c_void,                    // 책갈피 목적지
+    dest_page_index: unsafe extern "C" fn(Doc, *mut c_void) -> i32,                         // 목적지 쪽(0부터, 모르면 -1)
     // OCR(스캔 쪽 판정 · 쪽 그리기) 용
     page_width: unsafe extern "C" fn(Page) -> f32,
     page_height: unsafe extern "C" fn(Page) -> f32,
@@ -168,6 +174,11 @@ fn load() -> Result<Mutex<Api>, String> {
             get_char_box: sym!(b"FPDFText_GetCharBox\0"),
             get_char_origin: sym!(b"FPDFText_GetCharOrigin\0"),
             is_generated: sym!(b"FPDFText_IsGenerated\0"), // [bong][2026-12-02] 만든 공백 빼기용
+            font_weight: sym!(b"FPDFText_GetFontWeight\0"),         // [bong][2026-12-02] 제목 판정 v2
+            font_info: sym!(b"FPDFText_GetFontInfo\0"),
+            bm_get_title: sym!(b"FPDFBookmark_GetTitle\0"),
+            bm_get_dest: sym!(b"FPDFBookmark_GetDest\0"),
+            dest_page_index: sym!(b"FPDFDest_GetDestPageIndex\0"),
             page_width: sym!(b"FPDF_GetPageWidthF\0"),
             page_height: sym!(b"FPDF_GetPageHeightF\0"),
             page_rotation: sym!(b"FPDFPage_GetRotation\0"),
@@ -213,6 +224,8 @@ fn api() -> Result<&'static Mutex<Api>, String> {
 // -필드: page_w · page_h = 회전 전 쪽 크기(pt) / images = 그림 객체(OCR 켬일 때만, 스캔 쪽 판정용)
 // -필드: page_rot = 쪽 회전 표시(/Rotate) — 시계 방향 90° 단위 횟수(0~3). 보이는 쪽 크기는 홀수면 page_w · page_h 를 바꾼 것
 // -필드: extra = 본문 밖 글(글상자 주석 · 서식 칸 값) — extra_text 켬일 때만. text 에는 섞지 않는다(스캔 판정이 text 만 보게)
+// -필드: lines = [bong][2026-12-02] 줄마다 글자 모양(want_styles 일 때만, text 의 줄 번호와 같음). 잉크 없는 줄은 None,
+//                글자 위치를 맞추지 못한 쪽은 빈 목록
 pub struct PageText {
     pub text: String,
     pub n_chars: i32,
@@ -223,6 +236,7 @@ pub struct PageText {
     pub page_rot: i32,
     pub images: Vec<ImgObj>,
     pub extra: Vec<ExtraText>,
+    pub lines: Vec<Option<crate::docmodel::pdfheading::LineStyle>>,
 }
 
 //------------------------------------------------------------------
@@ -261,7 +275,7 @@ pub struct ImgObj {
 impl PageText {
     // 빈 쪽(열지 않았거나 열기 실패)
     fn empty() -> PageText {
-        PageText { text: String::new(), n_chars: 0, sizes: None, tables: vec![], page_w: 0.0, page_h: 0.0, page_rot: 0, images: vec![], extra: vec![] }
+        PageText { text: String::new(), n_chars: 0, sizes: None, tables: vec![], page_w: 0.0, page_h: 0.0, page_rot: 0, images: vec![], extra: vec![], lines: vec![] }
     }
 }
 
@@ -281,7 +295,7 @@ impl PageText {
 //------------------------------------------------------------------
 pub fn read_pages(path: &str, want_sizes: bool, want_tables: bool, on_page: impl FnMut(usize, usize) -> bool)
                   -> Result<(Vec<PageText>, usize), String> {
-    read_pages_keep(path, want_sizes, want_tables, None, on_page)
+    read_pages_keep(path, want_sizes, want_tables, false, None, on_page)
 }
 
 //------------------------------------------------------------------
@@ -291,11 +305,12 @@ pub fn read_pages(path: &str, want_sizes: bool, want_tables: bool, on_page: impl
 //
 // -in: path · want_sizes · want_tables · on_page = read_pages 와 같음
 // -in: keep = Some(쪽 번호(0부터), 전체 쪽 수 → 읽을지) / None 이면 전부
+// -in: want_styles = [bong][2026-12-02] 줄마다 글자 모양(PageText.lines)도 읽을지 — 제목 판정 v2
 //
 // -out: Ok((쪽 결과 목록 — 읽지 않은 쪽은 빈 글, 전체 쪽 수))
 // -out: error = DLL·파일·열기 실패면 Err(오류문)
 //------------------------------------------------------------------
-pub fn read_pages_keep(path: &str, want_sizes: bool, want_tables: bool, keep: Option<&dyn Fn(usize, usize) -> bool>,
+pub fn read_pages_keep(path: &str, want_sizes: bool, want_tables: bool, want_styles: bool, keep: Option<&dyn Fn(usize, usize) -> bool>,
                        mut on_page: impl FnMut(usize, usize) -> bool) -> Result<(Vec<PageText>, usize), String> {
     let data = std::fs::read(path).map_err(|e| format!("PDF 읽기 실패: {}", e))?;
     let m = api()?;
@@ -360,7 +375,7 @@ pub fn read_pages_keep(path: &str, want_sizes: bool, want_tables: bool, keep: Op
                 //    글자 위치를 맞출 수 없는 쪽(서로게이트 불일치 · 글자 상자 실패)은 예전 그대로 둔다.
                 //==============================================================
                 let mut chars: Option<Vec<crate::docmodel::pdftable::CharPos>> = None;
-                match fix_reading_order(&a, tp, pt.n_chars, &raw_text, &raw_sizes) {
+                match fix_reading_order(&a, tp, pt.n_chars, &raw_text, &raw_sizes, want_styles) {
                     Some(fixed) => {
                         // 예전에 글자 수와 글 길이가 같던 쪽만 새 길이로 맞춘다(line_sizes 가 크기를 쓰는 조건 유지)
                         let raw_len = raw_text.chars().count();
@@ -372,6 +387,7 @@ pub fn read_pages_keep(path: &str, want_sizes: bool, want_tables: bool, keep: Op
                             pt.sizes = Some(fixed.sizes);
                         }
                         chars = Some(fixed.chars);
+                        pt.lines = fixed.lines; // [bong][2026-12-02] 줄 모양(want_styles 일 때만 차 있다)
                     }
                     None => {
                         pt.text = raw_text;
@@ -847,6 +863,7 @@ struct FixedPage {
     text: String,
     sizes: Vec<f64>,
     chars: Vec<crate::docmodel::pdftable::CharPos>,
+    lines: Vec<Option<crate::docmodel::pdfheading::LineStyle>>, // [bong][2026-12-02] 줄마다 글자 모양
 }
 
 //------------------------------------------------------------------
@@ -859,7 +876,7 @@ struct FixedPage {
 //
 // -out: Some(FixedPage) / 위치를 맞출 수 없으면 None(예전 글 그대로 쓴다)
 //------------------------------------------------------------------
-unsafe fn fix_reading_order(a: &Api, tp: TextPage, n: i32, raw_text: &str, raw_sizes: &[f64]) -> Option<FixedPage> {
+unsafe fn fix_reading_order(a: &Api, tp: TextPage, n: i32, raw_text: &str, raw_sizes: &[f64], want_styles: bool) -> Option<FixedPage> {
     use crate::docmodel::pdftable::CharPos;
     // 1) 상자 읽기
     let raw_chars: Vec<char> = raw_text.chars().collect();
@@ -886,7 +903,153 @@ unsafe fn fix_reading_order(a: &Api, tp: TextPage, n: i32, raw_text: &str, raw_s
             chars.push(CharPos { ch: out_char.ch, cx: out_char.cx, y: out_char.y, pos: new_pos });
         }
     }
-    Some(FixedPage { text, sizes, chars })
+    // 4) [bong][2026-12-02] 줄 모양 — 제목 판정 v2 를 켰을 때만(줄마다 글자 3개만 글꼴을 묻는다)
+    let mut lines: Vec<Option<crate::docmodel::pdfheading::LineStyle>> = vec![];
+    if want_styles {
+        let geoms = crate::docmodel::pdforder::line_geoms(&reordered, &glyphs);
+        for geom in geoms {
+            let style = geom.map(|g| line_style(a, tp, &g, &index_of));
+            lines.push(style);
+        }
+    }
+    Some(FixedPage { text, sizes, chars, lines })
+}
+
+//------------------------------------------------------------------
+// [bong][2026-12-02] 줄 하나의 글자 모양 — 표본 글자(최대 3개)의 굵기 · 글꼴을 묻고 다수결
+//=> 굵게 = 굵기 600 이상, 또는 글꼴 이름이 Bold 류, 또는 ForceBold 표시. 셋 다 모르면 None.
+//   글꼴 열쇠는 첫 표본 글자의 글꼴 이름(부분집합 접두어 'ABCDEF+' 뗀 것) 해시.
+//
+// -in: geom = 줄 범위 · 높이 · 표본(옛 글 위치) / index_of = 옛 글 위치 → pdfium 글자 번호
+// -out: LineStyle
+//------------------------------------------------------------------
+unsafe fn line_style(a: &Api, tp: TextPage, geom: &crate::docmodel::pdforder::LineGeom, index_of: &[i32])
+                     -> crate::docmodel::pdfheading::LineStyle {
+    let mut bold_votes: i32 = 0;   // 굵다 표
+    let mut known_votes: i32 = 0;  // 굵기를 알아낸 표
+    let mut font: u32 = 0;
+    for (k, old_pos) in geom.samples.iter().enumerate() {
+        let index = index_of[*old_pos];
+        let (name, flags) = font_name(a, tp, index);
+        let weight = (a.font_weight)(tp, index);
+        // 굵기 판정 — 굵기 값 · 이름 · ForceBold(글꼴 설명 flags 19번째 비트)
+        let force_bold = flags >= 0 && (flags & (1 << 18)) != 0;
+        let name_bold = is_bold_name(&name);
+        let knows = weight > 0 || !name.is_empty() || flags >= 0;
+        if knows {
+            known_votes += 1;
+            if weight >= 600 || name_bold || force_bold {
+                bold_votes += 1;
+            }
+        }
+        if k == 0 {
+            font = fnv1a(&name);
+        }
+    }
+    let bold = if known_votes == 0 { None } else { Some(bold_votes * 2 > known_votes) };
+    crate::docmodel::pdfheading::LineStyle {
+        height: geom.height as f32,
+        bold,
+        font,
+        x0: geom.x0 as f32,
+        x1: geom.x1 as f32,
+        top: geom.top as f32,
+        bottom: geom.bottom as f32,
+    }
+}
+
+// 글자의 글꼴 이름(부분집합 접두어 뗀 것) · 표시(flags, 모르면 -1)
+unsafe fn font_name(a: &Api, tp: TextPage, index: i32) -> (String, i32) {
+    let mut flags: i32 = -1;
+    let need = (a.font_info)(tp, index, std::ptr::null_mut(), 0, &mut flags) as usize;
+    if need == 0 {
+        return (String::new(), flags);
+    }
+    let mut buf = vec![0u8; need];
+    let got = (a.font_info)(tp, index, buf.as_mut_ptr() as *mut c_void, need as c_ulong, &mut flags) as usize;
+    let used = got.min(need).saturating_sub(1); // 끝 NUL 빼기
+    let full = String::from_utf8_lossy(&buf[..used]).to_string();
+    // 'ABCDEF+NanumGothicBold' → 'NanumGothicBold'
+    let name = match full.split_once('+') {
+        Some((prefix, rest)) if prefix.len() == 6 => rest.to_string(),
+        _ => full,
+    };
+    (name, flags)
+}
+
+// 글꼴 이름이 굵은 글꼴인지 — Bold · Black · Heavy · ExtraBold · SemiBold · HeadLine(HY견고딕 류)
+fn is_bold_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let words = ["bold", "black", "heavy", "headline", "gothic-extra", "gothicextra", "굵은"];
+    for word in words {
+        if lower.contains(word) {
+            return true;
+        }
+    }
+    false
+}
+
+// 글꼴 이름 해시(FNV-1a 32비트) — 스타일 열쇠용
+fn fnv1a(text: &str) -> u32 {
+    let mut hash: u32 = 0x811c9dc5;
+    for byte in text.as_bytes() {
+        hash ^= *byte as u32;
+        hash = hash.wrapping_mul(0x01000193);
+    }
+    hash
+}
+
+//------------------------------------------------------------------
+// [bong][2026-12-02] 책갈피(outline) 읽기 — 제목 판정 v2 의 책갈피 우선(설계서 3-6)
+//=> 깊이 우선으로 모두 돈다(순환 방지 · 최대 깊이 8). 쪽은 목적지 쪽(1부터, 모르면 0)
+//
+// -in: path = PDF 경로
+// -out: 책갈피 목록(문서 순서) / 열기 실패면 빈 목록
+//------------------------------------------------------------------
+pub fn read_outline(path: &str) -> Vec<crate::docmodel::pdfheading::OutlineItem> {
+    let mut out = vec![];
+    let data = match std::fs::read(path) {
+        Ok(d) => d,
+        Err(_) => return out,
+    };
+    let m = match api() {
+        Ok(m) => m,
+        Err(_) => return out,
+    };
+    let a = m.lock().unwrap_or_else(|p| p.into_inner());
+    unsafe {
+        let doc = (a.load_mem)(data.as_ptr() as *const c_void, data.len(), std::ptr::null());
+        if doc.is_null() {
+            return out;
+        }
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        walk_outline(&a, doc, std::ptr::null_mut(), 0, &mut seen, &mut out);
+        (a.close_doc)(doc);
+    }
+    out
+}
+
+// 책갈피 한 단 돌기
+unsafe fn walk_outline(a: &Api, doc: Doc, parent: *mut c_void, depth: i64, seen: &mut std::collections::HashSet<usize>,
+                       out: &mut Vec<crate::docmodel::pdfheading::OutlineItem>) {
+    const MAX_DEPTH: i64 = 8;     // 이보다 깊은 책갈피는 보지 않는다
+    const MAX_ITEMS: usize = 5000; // 책갈피가 이보다 많으면 그만(속도 방어)
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let mut bm = (a.bm_first_child)(doc, parent);
+    while !bm.is_null() && out.len() < MAX_ITEMS {
+        // 같은 책갈피를 두 번 만나면(순환) 그만
+        if !seen.insert(bm as usize) {
+            break;
+        }
+        let title = utf16_value(|buf, len| (a.bm_get_title)(bm, buf as *mut c_void, len));
+        let dest = (a.bm_get_dest)(doc, bm);
+        let page = if dest.is_null() { 0 } else { (a.dest_page_index)(doc, dest) as i64 + 1 };
+        out.push(crate::docmodel::pdfheading::OutlineItem { title: title.trim().to_string(), depth, page: page.max(0) });
+        walk_outline(a, doc, bm, depth + 1, seen, out);
+        bm = (a.bm_next_sibling)(doc, bm);
+    }
 }
 
 //------------------------------------------------------------------

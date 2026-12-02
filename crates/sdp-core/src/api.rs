@@ -69,7 +69,7 @@ pub fn options_from_json(j: &Value) -> Result<config::Options, (i32, String)> {
                 for (k2, v2) in obj(v, "pdf")? {
                     match k2.as_str() {
                         "tables" => o.pdf_tables = boolv(v2, "pdf.tables")?,
-                        "infer_headings" => o.pdf_infer_headings = boolv(v2, "pdf.infer_headings")?,
+                        "infer_headings" => o.pdf_infer_headings = heading_mode(v2)?, // [bong][2026-12-02] "style" · "size" · bool
                         _ => return Err((EINVAL, format!("모르는 옵션: pdf.{}", k2))),
                     }
                 }
@@ -294,6 +294,25 @@ fn obj<'a>(v: &'a Value, name: &str) -> Result<&'a Map<String, Value>, (i32, Str
 fn boolv(v: &Value, name: &str) -> Result<bool, (i32, String)> {
     v.as_bool().ok_or_else(|| (EINVAL, format!("{} 는 true/false", name)))
 }
+//------------------------------------------------------------------
+// [bong][2026-12-02] pdf.infer_headings 값 읽기
+//=> "style"(제목 판정 v2) · "size"(옛 글자 크기 규칙) · true(= "size", 0.5.1 까지 켜던 뜻 그대로) · false(끔)
+// -out: HeadingMode / 그 밖의 값이면 Err((EINVAL, 사유))
+//------------------------------------------------------------------
+fn heading_mode(v: &Value) -> Result<config::HeadingMode, (i32, String)> {
+    if let Some(flag) = v.as_bool() {
+        if flag {
+            return Ok(config::HeadingMode::Size);
+        }
+        return Ok(config::HeadingMode::Off);
+    }
+    match v.as_str() {
+        Some("style") => Ok(config::HeadingMode::Style),
+        Some("size") => Ok(config::HeadingMode::Size),
+        _ => Err((EINVAL, "pdf.infer_headings 는 \"style\" · \"size\" · true/false".into())),
+    }
+}
+
 // 정수 읽기
 fn intv(v: &Value, name: &str) -> Result<i64, (i32, String)> {
     v.as_i64().ok_or_else(|| (EINVAL, format!("{} 는 정수", name)))
@@ -823,4 +842,27 @@ pub fn extract_text(path: &str, fix_tables: bool) -> ApiResult {
     }
     let (t, n) = crate::extract::extract_text(path, fix_tables).map_err(|e| (EPARSE, e))?;
     Ok(json!({"text": t, "table_rows": n}))
+}
+
+#[cfg(test)]
+mod heading_option_tests {
+    use super::*;
+    use crate::config::HeadingMode;
+
+    // [bong][2026-12-02] pdf.infer_headings — 기본 style, "size"/true = 옛 규칙, false = 끔, 그 밖은 EINVAL
+    #[test]
+    fn infer_headings_values() {
+        let default = options_from_json(&serde_json::json!({})).unwrap();
+        assert_eq!(default.pdf_infer_headings, HeadingMode::Style);
+        let style = options_from_json(&serde_json::json!({"pdf": {"infer_headings": "style"}})).unwrap();
+        assert_eq!(style.pdf_infer_headings, HeadingMode::Style);
+        let size = options_from_json(&serde_json::json!({"pdf": {"infer_headings": "size"}})).unwrap();
+        assert_eq!(size.pdf_infer_headings, HeadingMode::Size);
+        let legacy_on = options_from_json(&serde_json::json!({"pdf": {"infer_headings": true}})).unwrap();
+        assert_eq!(legacy_on.pdf_infer_headings, HeadingMode::Size);
+        let off = options_from_json(&serde_json::json!({"pdf": {"infer_headings": false}})).unwrap();
+        assert_eq!(off.pdf_infer_headings, HeadingMode::Off);
+        let bad = options_from_json(&serde_json::json!({"pdf": {"infer_headings": "big"}}));
+        assert_eq!(bad.unwrap_err().0, EINVAL);
+    }
 }

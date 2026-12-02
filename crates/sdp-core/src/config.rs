@@ -33,7 +33,8 @@ pub const BLOCKS_VERSION: i64 = 9;
 // -필드: ocr_orient         = 쪽 방향 판별 · 보정 — 누운 · 뒤집힌 스캔 쪽을 바로 세워 OCR (OCR 쪽방향보정 설계서). false 면 이전과 같음
 // -필드: ocr_orient_flip    = 선 쪽도 뒤집힘(180°)을 확인하나(기본 false) — 끄면 누운 쪽(90 · 270°)만 판별해 바로 선 쪽에 붙는 시간이 0
 // -필드: pdf_tables         = PDF 테두리 표 검출
-// -필드: pdf_infer_headings = PDF 글자 크기로 제목 추론
+// -필드: pdf_infer_headings = PDF 제목 판정 방식 — [bong][2026-12-02] Style(기본, 글자 모양 + 번호 패턴 점수제 · 캡션) ·
+//                             Size(0.5.1 까지의 글자 크기 1.12배 규칙) · Off(끔). JSON 값 "style" · "size" · true(= "size") · false
 // -필드: extra_text         = 본문 밖 글 읽기(기본 true) — PDF 글상자(숨김 포함) · 서식 칸 값 · docx 메모 · pptx/docx SmartArt
 //                             (본문밖글읽기 설계서). false 면 0.1.x 와 같은 본문
 // -필드: cso_snf            = 문서 보안(DRM) 풀기 도구 경로(없으면 SIMPLERAG_SNF_EXE 환경변수)
@@ -41,6 +42,19 @@ pub const BLOCKS_VERSION: i64 = 9;
 // -필드: ort_path           = onnxruntime.dll 경로(None 이면 ORT_DYLIB_PATH 또는 exe 옆)
 // -필드: chunk              = 청킹 기본값(0.3.0~, 블록청킹 설계서) — 켜는 것은 호출마다(call_opts.chunk)
 //------------------------------------------------------------------
+//------------------------------------------------------------------
+// [bong][2026-12-02] PDF 제목 판정 방식 (PDF구조개선 설계서 3-7)
+// -값: Off   = 제목 판정 안 함(정규식 폴백만)
+// -값: Size  = 0.5.1 까지의 규칙 — 본문보다 1.12배 큰 짧은 줄
+// -값: Style = 제목 판정 v2 — 글자 모양 + 번호 사다리 + 캡션(docmodel::pdfheading)
+//------------------------------------------------------------------
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadingMode {
+    Off,
+    Size,
+    Style,
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     pub ocr: bool,
@@ -58,7 +72,7 @@ pub struct Options {
     pub ocr_orient: bool,
     pub ocr_orient_flip: bool,
     pub pdf_tables: bool,
-    pub pdf_infer_headings: bool,
+    pub pdf_infer_headings: HeadingMode,
     pub extra_text: bool,
     pub cso_snf: Option<String>,
     pub pdfium_path: Option<String>,
@@ -102,7 +116,8 @@ impl Default for Options {
             // 뒤집힘 확인은 끔 — 켜면 바로 선 쪽마다 0.02~0.31초(글 적은 쪽 +16~26%)가 붙는다. 뒤집힌 스캔은 드물다
             ocr_orient_flip: false,
             pdf_tables: true,
-            pdf_infer_headings: false,
+            // [bong][2026-12-02] 제목 판정 v2 기본 켬 — 꺼져 있으면 개선이 기본 사용자에게 가지 않는다(설계서 8 · 정할 것 1)
+            pdf_infer_headings: HeadingMode::Style,
             // 사이냅(snf)이 읽는 본문 밖 글을 같이 읽는다 — 두 엔진의 본문을 맞춘다(2026-11-18 사이냅 비교)
             extra_text: true,
             cso_snf: std::env::var("SIMPLERAG_SNF_EXE").ok().filter(|s| !s.is_empty()),

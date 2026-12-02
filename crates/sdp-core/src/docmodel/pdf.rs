@@ -3,7 +3,8 @@
 //    · 쪽 경계 — 블록마다 page
 //    · 머리말·꼬리말 — 쪽 맨 위·아래 2줄 가운데 3쪽 이상에서 되풀이되는 줄(숫자는 '#')
 //    · 쪽번호 — "12" · "- 12 -" · "3 / 30" · "Page 3" 꼴
-//    · 제목(P-2, 설정으로 켤 때만) — 본문보다 확연히 큰 짧은 줄
+//    · 제목 — [bong][2026-12-02] 기본은 제목 판정 v2(docmodel::pdfheading: 글자 모양 + 번호 사다리 + 캡션).
+//      pdf.infer_headings = "size" 면 옛 규칙(본문보다 확연히 큰 짧은 줄), false 면 끔
 //    · 표(extract.pdf_tables, 기본 켬) — 테두리 선으로 표를 찾아(pdftable) TABLE 블록으로 두고
 //      그 글자는 본문 줄에서 뺀다. 표 블록은 표가 시작된 줄 자리에 들어간다
 //    · 본문 밖 글(extra_text, 기본 켬) — 글상자 주석 · 서식 칸 값을 쪽의 글자층 줄 뒤 · OCR 줄 앞에
@@ -86,10 +87,13 @@ pub fn extract(path: &str, title: &str) -> Result<Document, String> {
 pub fn extract_keep(path: &str, title: &str, keep: Option<&dyn Fn(usize, usize) -> bool>) -> Result<Document, String> {
     let mut doc = Document::new("pdf", title);
     let t0 = std::time::Instant::now();
-    let infer = crate::config::cfg().pdf_infer_headings;
+    // [bong][2026-12-02] 제목 판정 방식 — Size(옛 글자 크기 규칙)면 글꼴 크기를, Style(v2)이면 줄 모양을 읽는다
+    let mode = crate::config::cfg().pdf_infer_headings;
+    let infer = mode == crate::config::HeadingMode::Size;
+    let use_style = mode == crate::config::HeadingMode::Style;
     let want_tables = crate::config::cfg().pdf_tables;
     let mut stop_note: Option<(usize, usize)> = None;
-    let (raw_pages, _n) = crate::pdfium::read_pages_keep(path, infer, want_tables, keep, |i, n| {
+    let (raw_pages, _n) = crate::pdfium::read_pages_keep(path, infer, want_tables, use_style, keep, |i, n| {
         if i >= MAX_PAGES || t0.elapsed().as_secs() > MAX_SECONDS {
             stop_note = Some((i, n));
             return false;
@@ -186,6 +190,18 @@ pub fn extract_keep(path: &str, title: &str, keep: Option<&dyn Fn(usize, usize) 
         }
     }
     let heads = if infer { infer_headings(&pages, &sizes, &edge) } else { HashMap::new() };
+    //==============================================================
+    // [bong][2026-12-02] 제목 판정 v2 — 줄 글 + 줄 모양 → 제목(수준) · 캡션 · 합쳐진 줄
+    //==============================================================
+    let style_plan = if use_style {
+        // 책갈피는 문서를 통째로 읽을 때만(고른 쪽만 읽는 비슷한 문서 찾기에서는 쓰지 않는다)
+        let outline = if keep.is_none() { crate::pdfium::read_outline(path) } else { vec![] };
+        let line_inputs = heading_inputs(&pages, &raw_pages, &ocr_from, &edge);
+        super::pdfheading::plan(&line_inputs, &outline)
+    } else {
+        super::pdfheading::Plan::default()
+    };
+    //==============================================================
     for (pi, (lines, at)) in pages.iter().zip(&anchors).enumerate() {
         let no = pi as i64 + 1;
         // 본문 밖 글은 글자층 줄 다음 · OCR 줄 앞에 한 번 넣는다
@@ -218,6 +234,22 @@ pub fn extract_keep(path: &str, title: &str, keep: Option<&dyn Fn(usize, usize) 
                 doc.blocks.push(Block::new(B::HEADING, t).lv(*lv).pg(Some(no)).src(B::SRC_INFERRED));
                 continue;
             }
+            // [bong][2026-12-02] 제목 판정 v2 — 앞 줄 제목 · 캡션에 합쳐진 줄은 따로 내지 않는다
+            if style_plan.absorbed.contains(&(no, j)) {
+                continue;
+            }
+            if let Some(role) = style_plan.roles.get(&(no, j)) {
+                let text = style_plan.texts.get(&(no, j)).cloned().unwrap_or_else(|| t.to_string());
+                match role {
+                    super::pdfheading::Role::Heading(lv) => {
+                        doc.blocks.push(Block::new(B::HEADING, text).lv(*lv).pg(Some(no)).src(B::SRC_INFERRED));
+                    }
+                    super::pdfheading::Role::Caption => {
+                        doc.blocks.push(Block::new(B::CAPTION, text).pg(Some(no)).src(B::SRC_INFERRED));
+                    }
+                }
+                continue;
+            }
             let kind = edge.get(&(no, j)).copied().unwrap_or(B::PARAGRAPH);
             doc.blocks.push(Block::new(kind, t).pg(Some(no)));
         }
@@ -231,6 +263,96 @@ pub fn extract_keep(path: &str, title: &str, keep: Option<&dyn Fn(usize, usize) 
         }
     }
     Ok(doc)
+}
+
+//------------------------------------------------------------------
+// [bong][2026-12-02] 제목 판정 v2 에 넣을 줄 목록 만들기
+//=> 쪽마다 줄 글(표 글자를 뺀 것) + 줄 모양(pdfium 이 읽은 PageText.lines). 머리말 · 꼬리말 · 쪽번호 ·
+//   OCR 줄은 skip 으로 둔다(판정하지 않고 이웃으로도 보지 않음).
+//
+// -in: pages    = 쪽마다 줄 글(OCR 줄 포함) / raw_pages = pdfium 쪽 결과(lines 는 글자층 줄만)
+// -in: ocr_from = 쪽마다 OCR 줄이 시작하는 줄 번호 / edge = 머리말 · 꼬리말 · 쪽번호 줄
+//
+// -out: LineIn 목록(쪽 · 줄 순서)
+//------------------------------------------------------------------
+fn heading_inputs(pages: &[Vec<String>], raw_pages: &[crate::pdfium::PageText], ocr_from: &[usize],
+                  edge: &HashMap<(i64, usize), &'static str>) -> Vec<super::pdfheading::LineIn> {
+    // 쪽 가장자리 줄 열쇠(숫자 → #)별로 나온 쪽 수 — 머리말 · 꼬리말이 정말 되풀이되는지 보려고
+    let key_pages = edge_key_pages(pages);
+    let n_pages = pages.len().max(1);
+    let mut out = vec![];
+    for (pi, lines) in pages.iter().enumerate() {
+        let no = pi as i64 + 1;
+        let styles = &raw_pages[pi].lines;
+        let zone = edge_zone(lines);
+        for (j, ln) in lines.iter().enumerate() {
+            let text = pyutil::strip(ln).to_string();
+            // 줄 모양 — 글자층 줄이고 모양을 읽었을 때만
+            let style = if j < ocr_from[pi] { styles.get(j).cloned().flatten() } else { None };
+            let is_ocr = j >= ocr_from[pi];
+            let skip = is_ocr || edge_skip(&text, edge.get(&(no, j)).copied(), zone.contains(&j), &key_pages, n_pages);
+            out.push(super::pdfheading::LineIn { page: no, idx: j, text, style, skip });
+        }
+    }
+    out
+}
+
+//------------------------------------------------------------------
+// [bong][2026-12-02] 가장자리 줄을 제목 판정에서 뺄지
+//=> 쪽번호는 늘 뺀다. 머리말 · 꼬리말로 잡힌 줄이라도
+//    - 캡션 꼴(`* 출처 : 자체작성` 이 쪽마다 아래에 되풀이)이면 넣는다 → caption
+//    - 번호 제목 꼴이고 그 글이 문서 쪽의 20% 이하에만 나오면 넣는다
+//      (통합보고서는 품목마다 `(1) 세계시장` 이 쪽 맨 위에 와서 머리말로 잡힌다. 진짜 머리말은 거의 모든 쪽에 나온다)
+//   머리말로 안 잡혔어도 가장자리에서 3쪽 이상 되풀이되는 글(머리말의 첫 등장)은 뺀다.
+//
+// -in: text = 줄 글 / kind = edge_kinds 결과 / in_zone = 쪽 맨 위 · 아래 2줄인지
+// -in: key_pages = 가장자리 줄 열쇠 → 나온 쪽 수 / n_pages = 문서 쪽 수
+// -out: true = 판정에서 뺀다
+//------------------------------------------------------------------
+fn edge_skip(text: &str, kind: Option<&'static str>, in_zone: bool, key_pages: &HashMap<String, usize>, n_pages: usize) -> bool {
+    const MAX_HEADING_REPEAT: f64 = 0.2; // 번호 제목이 머리말 자리에서 되풀이되어도 이 비율 이하 쪽에만 나오면 제목으로 본다
+    if kind == Some(B::PAGE_NUMBER) {
+        return true;
+    }
+    let pages_seen = key_pages.get(&edge_key(text)).copied().unwrap_or(0);
+    let is_repeated = pages_seen >= MIN_REPEAT_PAGES;
+    let is_edge = kind.is_some() || (in_zone && is_repeated);
+    if !is_edge {
+        return false;
+    }
+    if super::pdfheading::is_caption(text) {
+        return false;
+    }
+    let is_numbered = super::pdfheading::ladder_rank(text).is_some();
+    let is_rare = (pages_seen as f64) <= n_pages as f64 * MAX_HEADING_REPEAT;
+    !(is_numbered && is_rare)
+}
+
+// 가장자리 줄 열쇠 — edge_kinds 와 같은 규칙(공백 하나로, 숫자 → #)
+fn edge_key(s: &str) -> String {
+    DIGITS.replace_all(&WS.replace_all(s, " "), "#").to_string()
+}
+
+// 쪽 맨 위 · 아래 줄 번호(빈 줄 제외) — 머리말 판정(EDGE_LINES)보다 한 줄 넓게 본다
+// => 머리말을 두 번 그린 문서(Keysight `SCPI Basics` 가 2 · 3번째 줄에 겹침)에서 셋째 줄 사본까지 잡으려고
+fn edge_zone(lines: &[String]) -> Vec<usize> {
+    const ZONE_LINES: usize = EDGE_LINES + 1;
+    let idx: Vec<usize> = (0..lines.len()).filter(|&j| !pyutil::strip(&lines[j]).is_empty()).collect();
+    let mut zone: Vec<usize> = idx.iter().take(ZONE_LINES).copied().collect();
+    zone.extend(idx.iter().skip(idx.len().saturating_sub(ZONE_LINES)).copied());
+    zone
+}
+
+// 가장자리 줄 열쇠 → 나온 쪽 수
+fn edge_key_pages(pages: &[Vec<String>]) -> HashMap<String, usize> {
+    let mut seen: HashMap<String, std::collections::HashSet<usize>> = HashMap::new();
+    for (pi, lines) in pages.iter().enumerate() {
+        for j in edge_zone(lines) {
+            let key = edge_key(pyutil::strip(&lines[j]));
+            seen.entry(key).or_default().insert(pi);
+        }
+    }
+    seen.into_iter().map(|(k, v)| (k, v.len())).collect()
 }
 
 //------------------------------------------------------------------

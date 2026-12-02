@@ -160,6 +160,13 @@ fn heading_fallback(doc: &mut Document) {
         let b = &doc.blocks[i];
         b.kind == B::HEADING && !b.synthetic && b.source == B::SRC_INFERRED
     }).collect();
+    // [bong][2026-12-02] PDF 제목 판정 v2 가 제목을 3개 이상 찾았으면 정규식 폴백은 돌지 않는다(설계서 3-7)
+    // => 폴백이 일러두기 문장(`1. 본 보고서의 내용을 …`)을 번호절 제목으로 올리던 것을 막는다.
+    //    옛 규칙(Size)은 예전처럼 inferred 위에 정규식 제목을 붙인다
+    let is_pdf_style = doc.format == "pdf" && crate::config::cfg().pdf_infer_headings == crate::config::HeadingMode::Style;
+    if is_pdf_style && inferred.len() >= MIN_PARSER_HEADINGS {
+        return;
+    }
     let mut base = 0;
     if inferred.len() >= MIN_PARSER_HEADINGS {
         base = inferred.iter().map(|&i| doc.blocks[i].level.max(1)).max().unwrap_or(0);
