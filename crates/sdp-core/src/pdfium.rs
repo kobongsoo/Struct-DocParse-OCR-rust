@@ -402,7 +402,7 @@ pub fn read_pages_keep(path: &str, want_sizes: bool, want_tables: bool, want_sty
                 if want_tables && !pt.text.is_empty() {
                     // [bong][2026-12-02] 새 글 기준 글자 위치를 넘긴다 · 상자도 함께(pdf.boxes)
                     let want_boxes = crate::config::cfg().pdf_boxes;
-                    let (tables, boxes) = page_tables(&a, page, chars, want_boxes);
+                    let (tables, boxes) = page_tables(&a, page, chars, want_boxes, &pt.text, &pt.lines);
                     pt.tables = tables;
                     pt.boxes = boxes;
                 }
@@ -584,7 +584,9 @@ const HLINE_ROWS_MIN: usize = 2;
 // [bong][2026-12-02] 글자 위치는 순서를 바로잡은 새 글 기준으로 받는다(fix_reading_order) — None 이면 표 없음
 // [bong][2026-12-02] 상자(표가 아닌 닫힌 테두리)도 함께 돌려준다 — want_boxes 일 때만(설계서 4-1)
 // -out: (표 목록, 상자 목록)
-unsafe fn page_tables(a: &Api, page: Page, chars: Option<Vec<crate::docmodel::pdftable::CharPos>>, want_boxes: bool)
+// [bong][2026-12-02] text · line_styles — 상자 제목 떼기(split_box_titles)용, 줄 모양이 없으면(제목 판정 v2 아님) 떼지 않는다
+unsafe fn page_tables(a: &Api, page: Page, chars: Option<Vec<crate::docmodel::pdftable::CharPos>>, want_boxes: bool,
+                      text: &str, line_styles: &[Option<crate::docmodel::pdfheading::LineStyle>])
                       -> (Vec<crate::docmodel::pdftable::Table>, Vec<crate::docmodel::pdftable::TextBox>) {
     use crate::docmodel::pdftable as T;
     // 글자 위치를 맞추지 못한 쪽은 표를 찾지 않는다
@@ -616,6 +618,11 @@ unsafe fn page_tables(a: &Api, page: Page, chars: Option<Vec<crate::docmodel::pd
             if want_boxes {
                 let (page_w, page_h) = ((a.page_width)(page) as f64, (a.page_height)(page) as f64);
                 boxes = T::boxes_from(&comps, &chars, &tables, page_w, page_h);
+                // [bong][2026-12-02] 본문보다 확실히 큰 상자 제목 줄은 상자 밖 보통 줄로(제목 판정에 맡김)
+                if !line_styles.is_empty() {
+                    let heights: Vec<Option<f64>> = line_styles.iter().map(|s| s.as_ref().map(|s| s.height as f64)).collect(); // 줄마다 글자 높이
+                    T::split_box_titles(&mut boxes, text, &heights);
+                }
             }
         }
     }

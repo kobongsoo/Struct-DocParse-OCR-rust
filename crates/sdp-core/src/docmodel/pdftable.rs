@@ -1179,11 +1179,156 @@ pub fn boxes_from(comps: &[(Vec<Seg>, Vec<Seg>)], chars: &[CharPos], tables: &[T
     kept
 }
 
+//==============================================================
+// [bong][2026-12-02] 상자 제목 떼기 — 상자 본문보다 확실히 큰 맨 앞 줄(옆 상자 제목)은 상자 밖 보통 줄로 돌린다
+//=> 연준 보고서 옆 상자 `More on the Federal Reserve’s Monitoring Efforts`(14pt, 본문 9pt)가 상자 글에 묻혀
+//   제목이 될 수 없던 것(영문 정답지 fed_p5). 뗀 줄이 제목인지는 제목 판정 v2 가 정한다(제목 스타일이 아니면 문단).
+//   한국어 단계 상자처럼 제목 줄이 본문과 크기가 비슷하면 떼지 않는다 — 상자 하나 = 블록 하나 그대로.
+//==============================================================
+const BOX_TITLE_RATIO: f64 = 1.3;       // 제목 줄 글자 높이가 상자 본문(가운데값)의 이 배 이상
+const BOX_TITLE_MAX_LINES: usize = 3;   // 제목은 맨 앞 이 줄 수까지
+const BOX_TITLE_MAX_CHARS: usize = 100; // 제목 글 길이 상한(이어 붙인 것)
+const BOX_BODY_MIN_LINES: usize = 3;    // 상자 본문이 이 줄 수 이상일 때만(짧은 상자는 제목 · 본문 구분이 불안)
+
+//------------------------------------------------------------------
+// 상자마다 제목 줄 글자를 used 에서 뺀다
+// -in : boxes = 상자 목록(바뀜) / text = 쪽 글 / line_heights = 쪽 줄마다 글자 높이(pdfium 줄 모양, 모르면 None)
+// -out: 없음(boxes 의 used 가 줄어듦)
+//------------------------------------------------------------------
+pub fn split_box_titles(boxes: &mut [TextBox], text: &str, line_heights: &[Option<f64>]) {
+    let chars: Vec<char> = text.chars().collect();
+    // 0) 글자 위치 → 쪽 줄 번호 (pdf.rs split_lines 와 같은 규칙: \r\n 은 하나)
+    let mut line_of: Vec<usize> = Vec::with_capacity(chars.len());
+    let mut line_no: usize = 0;
+    let mut k: usize = 0;
+    while k < chars.len() {
+        line_of.push(line_no);
+        let ch = chars[k];
+        if ch == '\r' && k + 1 < chars.len() && chars[k + 1] == '\n' {
+            line_of.push(line_no);
+            k += 2;
+            line_no += 1;
+            continue;
+        }
+        if ch == '\r' || ch == '\n' {
+            line_no += 1;
+        }
+        k += 1;
+    }
+    for b in boxes.iter_mut() {
+        if b.strip {
+            continue; // 한 줄짜리 제목 띠는 그대로(caption)
+        }
+        // 1) 상자 글자를 줄로 나누기 — 사이에 줄바꿈이 있으면 새 줄
+        let mut box_lines: Vec<Vec<usize>> = vec![vec![]];
+        let mut prev: Option<usize> = None;
+        for &pos in b.used.iter() {
+            if pos >= chars.len() {
+                continue;
+            }
+            if let Some(before) = prev {
+                let has_break = chars[before + 1..pos].iter().any(|c| *c == '\r' || *c == '\n');
+                if has_break {
+                    box_lines.push(vec![]);
+                }
+            }
+            box_lines.last_mut().unwrap().push(pos);
+            prev = Some(pos);
+        }
+        // 2) 상자 줄마다 글자 높이 — 그 줄 첫 글자가 있는 쪽 줄의 높이(모르면 0)
+        //    => 상자 줄이 쪽 줄과 같은 줄이 아닐 수도 있다(상자 옆 본문과 한 쪽 줄로 묶인 경우) — 그때는 그 쪽 줄 높이
+        let mut line_sizes: Vec<f64> = vec![];
+        for line in &box_lines {
+            let mut height: f64 = 0.0;
+            if let Some(&first) = line.first() {
+                let page_line = line_of[first];
+                height = line_heights.get(page_line).copied().flatten().unwrap_or(0.0);
+            }
+            line_sizes.push(height);
+        }
+        // 3) 맨 앞에서 본문보다 확실히 큰 줄 수 세기 — 본문 높이 = 맨 앞 줄을 뺀 나머지 줄의 가운데값
+        let mut rest: Vec<f64> = line_sizes.iter().skip(1).copied().filter(|v| *v > 0.0).collect();
+        let body_size = median_of(&mut rest);
+        if body_size <= 0.0 {
+            continue;
+        }
+        let mut n_title: usize = 0;
+        for size in line_sizes.iter().take(BOX_TITLE_MAX_LINES) {
+            if *size >= body_size * BOX_TITLE_RATIO {
+                n_title += 1;
+            } else {
+                break;
+            }
+        }
+        if n_title == 0 {
+            continue;
+        }
+        // 4) 조건 확인 — 본문 줄 수 · 제목 길이 · 글머리 기호 아님 · 글자 있음
+        let body_lines = box_lines.len() - n_title;
+        let mut title_text = String::new();
+        for line in box_lines.iter().take(n_title) {
+            for &pos in line {
+                title_text.push(chars[pos]);
+            }
+            title_text.push(' ');
+        }
+        let title_trimmed = title_text.trim();
+        let title_len = title_trimmed.chars().count();
+        let starts_with_bullet = title_trimmed.starts_with(['•', '·', '▪', '-', '–', '○', '●']);
+        let has_letters = title_trimmed.chars().any(|c| c.is_alphabetic());
+        let ok = body_lines >= BOX_BODY_MIN_LINES && title_len <= BOX_TITLE_MAX_CHARS && !starts_with_bullet && has_letters;
+        if !ok {
+            continue;
+        }
+        // [디버그] SDP_DEBUG_BOXES 가 있으면 뗀 상자 제목을 표준 오류로(영향 범위 확인용)
+        if std::env::var_os("SDP_DEBUG_BOXES").is_some() {
+            eprintln!("BOX_TITLE {} / 본문 높이 {:.1}", title_trimmed, body_size);
+        }
+        // 5) 제목 줄 글자를 상자에서 뺀다 → 쪽 본문 줄로 남는다
+        for line in box_lines.iter().take(n_title) {
+            for pos in line {
+                b.used.remove(pos);
+            }
+        }
+    }
+}
+
+// 가운데값(빈 목록이면 0)
+fn median_of(values: &mut Vec<f64>) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    values[values.len() / 2]
+}
+//==============================================================
+
 #[cfg(test)]
 mod box_tests {
     use super::*;
 
     // [bong][2026-12-02] 점선 잇기 — 1.2pt 간격 0.5pt 점 50개는 가로선 하나, 세로 점선도, 멀리 떨어진 점은 안 이음
+    // [bong][2026-12-02] 상자 본문보다 확실히 큰 맨 앞 줄은 상자에서 떼고, 크기가 비슷하면 그대로
+    #[test]
+    fn box_title_split_only_when_bigger() {
+        let text = "More on\nSee the section\nof the website\nfor details\nand more";
+        let heights = vec![Some(14.0), Some(9.0), Some(9.0), Some(9.0), Some(9.0)]; // 쪽 줄마다 높이 — 첫 줄만 14
+        let mut used: BTreeSet<usize> = BTreeSet::new();
+        for (k, c) in text.chars().enumerate() {
+            if c != '\n' {
+                used.insert(k);
+            }
+        }
+        let mut boxes = vec![TextBox { bbox: (0.0, 0.0, 100.0, 100.0), used: used.clone(), strip: false }];
+        split_box_titles(&mut boxes, text, &heights);
+        assert!(!boxes[0].used.contains(&0)); // 제목 글자는 빠짐
+        assert!(boxes[0].used.contains(&8));  // 본문 글자는 남음
+        // 크기가 같으면 그대로
+        let mut same = vec![TextBox { bbox: (0.0, 0.0, 100.0, 100.0), used: used.clone(), strip: false }];
+        split_box_titles(&mut same, text, &vec![Some(9.0); 5]);
+        assert_eq!(same[0].used, used);
+    }
+
     #[test]
     fn dots_join_into_lines() {
         let mut dots: Vec<(f64, f64, f64)> = vec![];
