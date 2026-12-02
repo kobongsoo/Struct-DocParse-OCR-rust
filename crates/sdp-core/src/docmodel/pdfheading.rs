@@ -395,6 +395,100 @@ fn is_author_line(lines: &[LineIn], unit: &Unit) -> bool {
 }
 //==============================================================
 
+//==============================================================
+// [bong][2026-12-02] 이름 목록 알아보기 — 표지 저자 명단
+//=> NIST IR 8473 표지의 `Jim McCarthy` · `Nakia Grayson` … 12줄(14pt, 본문 12pt)이 본문보다 커서 제목으로 잡히던 것.
+//   이메일이 없어 저자 줄 규칙(is_author_line)에 걸리지 않는다. 사람 이름 꼴 줄(대문자로 시작하는 낱말 2~4개)이
+//   같은 글꼴 · 굵기로 NAME_RUN_MIN 줄 이상 연달아 쌓이면 이름 목록으로 본다.
+//   => 높이로 이웃을 고르면 안 된다 — `Karen Quigg` 는 Q 꼬리 때문에 줄 높이가 12.2 로 이웃(9.5)보다 컸다. `Intended Use` 처럼 이름 꼴인 제목도
+//   혼자 있으면 해당하지 않는다.
+//==============================================================
+// 이름 낱말 — `Jim` · `McCarthy` · `O’Neil` · `Ann-Marie` · `J.` (+ 각주 표시 `*` `∗` `†` `‡`), 소문자 낱말 이음(`van` · `de`)은 따로
+static NAME_TOKEN: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(?:\p{Lu}\p{Ll}*(?:\p{Lu}\p{Ll}+)?(?:[-'’]\p{Lu}?\p{Ll}+)*|\p{Lu}\.)[*∗†‡]*,?$").unwrap());
+const NAME_PARTICLES: [&str; 8] = ["de", "van", "von", "der", "da", "di", "la", "le"]; // 이름 안 소문자 낱말
+const NAME_RUN_MIN: usize = 3;          // 이름 꼴 줄이 이만큼 연달아 있어야 목록
+
+// 사람 이름 꼴 줄인지 — 낱말 2~4개, 모두 이름 낱말(소문자 이음 낱말은 가운데만), 대문자 시작 낱말 2개 이상
+fn is_name_like(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() < 2 || words.len() > 4 {
+        return false;
+    }
+    let mut capitalized: usize = 0;
+    for (k, word) in words.iter().enumerate() {
+        let is_middle = k > 0 && k + 1 < words.len();
+        if is_middle && NAME_PARTICLES.contains(word) {
+            continue;
+        }
+        if !NAME_TOKEN.is_match(word) {
+            return false;
+        }
+        capitalized += 1;
+    }
+    capitalized >= 2
+}
+
+//------------------------------------------------------------------
+// 덩어리가 이름 목록 안에 있는지
+// -in : lines = 판정 줄 / unit = 후보 덩어리
+// -out: true = 덩어리 줄이 모두 이름 꼴이고, 위아래 이웃까지 같은 글꼴 · 굵기 이름 꼴 줄이 NAME_RUN_MIN 줄 이상 이어짐
+//------------------------------------------------------------------
+fn in_name_list(lines: &[LineIn], unit: &Unit) -> bool {
+    // 1) 덩어리 줄이 모두 이름 꼴인지
+    for &pos in &unit.lines {
+        if !is_name_like(&lines[pos].text) {
+            return false;
+        }
+    }
+    let first_pos = unit.lines[0];
+    let last_pos = *unit.lines.last().unwrap();
+    let (font, bold) = match &lines[first_pos].style {
+        Some(s) => (s.font, s.bold),
+        None => return false,
+    };
+    // 같은 글꼴 · 굵기 · 이름 꼴 이웃인지
+    let is_name_neighbor = |line: &LineIn| -> bool {
+        let same_font = match &line.style {
+            Some(s) => s.font == font && s.bold == bold,
+            None => false,
+        };
+        same_font && is_name_like(&line.text)
+    };
+    // 2) 위로 이어지는 이름 꼴 줄
+    let mut run = unit.lines.len();
+    let page = lines[first_pos].page;
+    let mut k = first_pos;
+    while k > 0 {
+        k -= 1;
+        let line = &lines[k];
+        if line.page != page || line.skip {
+            break;
+        }
+        if line.text.is_empty() {
+            continue;
+        }
+        if !is_name_neighbor(line) {
+            break;
+        }
+        run += 1;
+    }
+    // 3) 아래로 이어지는 이름 꼴 줄
+    for line in lines.iter().skip(last_pos + 1) {
+        if line.page != page || line.skip {
+            break;
+        }
+        if line.text.is_empty() {
+            continue;
+        }
+        if !is_name_neighbor(line) {
+            break;
+        }
+        run += 1;
+    }
+    run >= NAME_RUN_MIN
+}
+//==============================================================
+
 // [bong][2026-12-02] 쪽마다 '쪽 번호로 끝나는 줄' 수 — 점선 없는 목차 쪽 알아보기용
 fn page_ref_counts(lines: &[LineIn]) -> HashMap<i64, usize> {
     let mut counts: HashMap<i64, usize> = HashMap::new();
@@ -578,6 +672,14 @@ pub fn plan(lines: &[LineIn], outline: &[OutlineItem]) -> Plan {
             // [디버그] SDP_DEBUG_HEADING 이 있으면 저자 줄로 뺀 것을 표준 오류로(영향 범위 확인용)
             if std::env::var_os("SDP_DEBUG_HEADING").is_some() {
                 eprintln!("AUTHOR p{} {}", first.page, unit.text);
+            }
+            debug_line(first, &unit.text, -100);
+            continue;
+        }
+        // 3-3-2) [bong][2026-12-02] 이름 목록(표지 저자 명단) — 이름 꼴 줄이 같은 높이로 3줄 이상 쌓여 있으면 제목이 아니다
+        if in_name_list(lines, unit) {
+            if std::env::var_os("SDP_DEBUG_HEADING").is_some() {
+                eprintln!("NAMES p{} {}", first.page, unit.text);
             }
             debug_line(first, &unit.text, -100);
             continue;
@@ -1432,6 +1534,26 @@ mod tests {
         assert_eq!(map.get(&(1, "Purpose".to_string())), Some(&1));
         assert_eq!(map.get(&(1, "Scope".to_string())), None); // 다른 쪽이면 안 맞춤
         assert_eq!(map.get(&(2, "Scope".to_string())), Some(&1));
+    }
+
+    // [bong][2026-12-02] 이름 꼴 줄이 3줄 이상 쌓이면 이름 목록, 혼자 있는 이름 꼴 제목은 아님
+    #[test]
+    fn name_list_on_cover() {
+        assert!(is_name_like("Jim McCarthy"));
+        assert!(is_name_like("Jim McCarthy*"));
+        assert!(is_name_like("Ludwig van Beethoven"));
+        assert!(!is_name_like("Purpose"));
+        assert!(!is_name_like("Overview of the Cybersecurity Framework"));
+        let cover = vec![
+            line(1, 0, "Jim McCarthy", 12.0, false, 700.0),
+            line(1, 1, "Nakia Grayson", 12.0, false, 684.0),
+            line(1, 2, "Karen Quigg", 12.0, false, 668.0),
+        ];
+        let unit = Unit { lines: vec![2], text: "Karen Quigg".to_string() };
+        assert!(in_name_list(&cover, &unit));
+        let alone = vec![line(1, 0, "Intended Use", 12.0, true, 700.0), line(1, 1, "The profile is intended for a general audience.", 10.0, false, 684.0)];
+        let unit = Unit { lines: vec![0], text: "Intended Use".to_string() };
+        assert!(!in_name_list(&alone, &unit));
     }
 
     // [bong][2026-12-02] 바로 아래 이메일에 이름 · 소속 낱말이 있으면 저자 줄, 제목 낱말이 없으면(연락처 제목) 아님
