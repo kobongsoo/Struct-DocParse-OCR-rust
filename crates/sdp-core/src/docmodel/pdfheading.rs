@@ -1450,6 +1450,8 @@ fn assign_levels(lines: &[LineIn], units: &[Unit], heads: &[(usize, Option<i64>,
 
     // 6) [bong][2026-12-02] 태그 PDF 제목 표시로 수준 바로잡기 — 책갈피가 없을 때만
     apply_tag_levels(lines, units, heads, &mut levels);
+    // 7) [bong][2026-12-02] 표지 제목을 책갈피 제목 위로 — 책갈피가 있을 때만
+    apply_cover_levels(lines, units, heads, &mut levels);
     levels
 }
 
@@ -1463,6 +1465,68 @@ fn assign_levels(lines: &[LineIn], units: &[Unit], heads: &[(usize, Option<i64>,
 //   제목인지 아닌지에는 쓰지 않는다(태그가 틀린 문서가 있어 판정은 모양 · 번호로만).
 // -in : lines · units · heads = assign_levels 와 같음 / levels = 원래 수준(바뀜)
 //------------------------------------------------------------------
+//------------------------------------------------------------------
+// [bong][2026-12-02] 표지 제목 수준 — 책갈피 제목보다 앞에 있고 모든 책갈피 제목보다 확실히 큰 제목은 맨 위 단
+//=> 책갈피에 없는 제목은 책갈피 단 아래로 두는 규칙(outline_base) 때문에 NIST IR 8473 표지 제목
+//   `Cybersecurity Framework Profile …`(20pt)이 `Introduction`(책갈피 1단, 8.6) 보다 낮은 수준 4 로 나오던 것.
+//   가장 큰 표지 제목 묶음만 1 단으로 하고, 나머지 제목은 모두 한 단 내린다. 표지의 작은 글(총서 이름
+//   `NIST Interagency Report`)은 2 단 — 이것까지 단을 따로 주면 장 제목이 3 으로 밀린다.
+//   첫 책갈피 제목보다 앞에 있어야 한다 — 본문 중간의 큰 글(그림 숫자 등)이 전체 단을 밀지 않게.
+// -in : lines · units · heads = assign_levels 와 같음 / levels = 수준(바뀜)
+//------------------------------------------------------------------
+fn apply_cover_levels(lines: &[LineIn], units: &[Unit], heads: &[(usize, Option<i64>, Option<i64>)], levels: &mut [i64]) {
+    // 줄 높이(모르면 0)
+    let height_of = |unit_no: usize| -> f64 {
+        match &lines[units[unit_no].lines[0]].style {
+            Some(s) => s.height as f64,
+            None => 0.0,
+        }
+    };
+    // 1) 책갈피 제목 — 첫 위치와 가장 큰 높이
+    let mut first_outline: Option<usize> = None;
+    let mut max_outline_height: f64 = 0.0;
+    for (unit_no, _, depth) in heads {
+        if depth.is_none() {
+            continue;
+        }
+        first_outline = Some(first_outline.map_or(*unit_no, |f| f.min(*unit_no)));
+        max_outline_height = max_outline_height.max(height_of(*unit_no));
+    }
+    let first_outline = match first_outline {
+        Some(f) => f,
+        None => return, // 책갈피 없음
+    };
+    if max_outline_height <= 0.0 {
+        return;
+    }
+    // 2) 표지 제목 — 책갈피 아닌 제목 중 첫 책갈피 제목보다 앞 · 모든 책갈피 제목보다 확실히 큼
+    let mut is_cover: Vec<bool> = Vec::with_capacity(heads.len());
+    let mut cover_heights: Vec<f64> = vec![];
+    for (unit_no, _, depth) in heads {
+        let height = height_of(*unit_no);
+        let cover = depth.is_none() && *unit_no < first_outline && height > max_outline_height * STYLE_BIG;
+        if cover {
+            cover_heights.push(height);
+        }
+        is_cover.push(cover);
+    }
+    if cover_heights.is_empty() {
+        return;
+    }
+    // 3) 가장 큰 표지 제목 높이
+    let top_height = cover_heights.iter().copied().fold(0.0, f64::max);
+    // 4) 가장 큰 묶음(5% 안)은 1, 작은 표지 글은 2, 나머지는 한 단 내림
+    for (k, (unit_no, _, _)) in heads.iter().enumerate() {
+        if is_cover[k] {
+            let height = height_of(*unit_no);
+            let is_top = height * STYLE_BIG >= top_height;
+            levels[k] = if is_top { 1 } else { 2 };
+        } else {
+            levels[k] += 1;
+        }
+    }
+}
+
 const TAG_SHARE_MIN: f64 = 0.8; // 표시를 가진 제목 비율 하한
 fn apply_tag_levels(lines: &[LineIn], units: &[Unit], heads: &[(usize, Option<i64>, Option<i64>)], levels: &mut [i64]) {
     // 1) 책갈피로 정한 제목이 있으면 그대로
@@ -1534,6 +1598,25 @@ mod tests {
         assert_eq!(map.get(&(1, "Purpose".to_string())), Some(&1));
         assert_eq!(map.get(&(1, "Scope".to_string())), None); // 다른 쪽이면 안 맞춤
         assert_eq!(map.get(&(2, "Scope".to_string())), Some(&1));
+    }
+
+    // [bong][2026-12-02] 첫 책갈피 제목보다 앞의 큰 표지 제목은 1, 책갈피 제목은 한 단 내림, 뒤의 큰 글은 표지 아님
+    #[test]
+    fn cover_title_above_outline() {
+        let lines = vec![
+            line(1, 0, "Cover Title Of The Report", 20.0, true, 700.0),
+            line(2, 0, "Introduction", 9.0, true, 700.0),
+            line(3, 0, "Huge Chart Number", 30.0, true, 700.0),
+        ];
+        let units = vec![
+            Unit { lines: vec![0], text: lines[0].text.clone() },
+            Unit { lines: vec![1], text: lines[1].text.clone() },
+            Unit { lines: vec![2], text: lines[2].text.clone() },
+        ];
+        let heads = vec![(0, None, None), (1, None, Some(0)), (2, None, None)];
+        let mut levels = vec![4, 1, 4];
+        apply_cover_levels(&lines, &units, &heads, &mut levels);
+        assert_eq!(levels, vec![1, 2, 5]);
     }
 
     // [bong][2026-12-02] 이름 꼴 줄이 3줄 이상 쌓이면 이름 목록, 혼자 있는 이름 꼴 제목은 아님
