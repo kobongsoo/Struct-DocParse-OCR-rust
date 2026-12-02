@@ -14,6 +14,7 @@ pub mod markdown;
 pub mod hwpx;
 pub mod ooxml;
 pub mod pdf;
+pub mod pdforder;
 pub mod pdftable;
 pub mod postprocess;
 pub mod pptx;

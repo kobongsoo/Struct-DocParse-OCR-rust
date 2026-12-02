@@ -45,6 +45,7 @@ struct Api {
     get_unicode: unsafe extern "C" fn(TextPage, i32) -> u32,
     get_char_box: unsafe extern "C" fn(TextPage, i32, *mut f64, *mut f64, *mut f64, *mut f64) -> i32,
     get_char_origin: unsafe extern "C" fn(TextPage, i32, *mut f64, *mut f64) -> i32,
+    is_generated: unsafe extern "C" fn(TextPage, i32) -> i32, // [bong][2026-12-02] pdfium 이 만든 글자인지(1=만듦, 0=실제, -1=오류)
     // OCR(스캔 쪽 판정 · 쪽 그리기) 용
     page_width: unsafe extern "C" fn(Page) -> f32,
     page_height: unsafe extern "C" fn(Page) -> f32,
@@ -166,6 +167,7 @@ fn load() -> Result<Mutex<Api>, String> {
             get_unicode: sym!(b"FPDFText_GetUnicode\0"),
             get_char_box: sym!(b"FPDFText_GetCharBox\0"),
             get_char_origin: sym!(b"FPDFText_GetCharOrigin\0"),
+            is_generated: sym!(b"FPDFText_IsGenerated\0"), // [bong][2026-12-02] 만든 공백 빼기용
             page_width: sym!(b"FPDF_GetPageWidthF\0"),
             page_height: sym!(b"FPDF_GetPageHeightF\0"),
             page_rotation: sym!(b"FPDFPage_GetRotation\0"),
@@ -343,17 +345,45 @@ pub fn read_pages_keep(path: &str, want_sizes: bool, want_tables: bool, keep: Op
             }
             if !tp.is_null() {
                 pt.n_chars = (a.count_chars)(tp);
-                pt.text = text_range(&a, tp, pt.n_chars);
+                let raw_text = text_range(&a, tp, pt.n_chars);
+                // 글자 번호(pdfium) 순 글꼴 크기 — 순서를 바로잡은 뒤 새 글 위치로 옮긴다
+                // => 크기가 필요 없으면 비워 둔다(fix_reading_order 는 빈 목록이면 0 으로 채운다)
+                let mut raw_sizes = Vec::with_capacity(pt.n_chars.max(0) as usize);
                 if want_sizes {
-                    let mut v = Vec::with_capacity(pt.n_chars.max(0) as usize);
                     for k in 0..pt.n_chars.max(0) {
-                        v.push((a.font_size)(tp, k));
+                        raw_sizes.push((a.font_size)(tp, k));
                     }
-                    pt.sizes = Some(v);
                 }
+                //==============================================================
+                // [bong][2026-12-02] 줄 안 읽기 순서 바로잡기(글꼴 묶음 순서 → x 순서) + NBSP 공백 정리
+                // => 영문·숫자 글꼴 묶음이 줄 끝으로 밀리던 문제(docmodel::pdforder 머리말 참고).
+                //    글자 위치를 맞출 수 없는 쪽(서로게이트 불일치 · 글자 상자 실패)은 예전 그대로 둔다.
+                //==============================================================
+                let mut chars: Option<Vec<crate::docmodel::pdftable::CharPos>> = None;
+                match fix_reading_order(&a, tp, pt.n_chars, &raw_text, &raw_sizes) {
+                    Some(fixed) => {
+                        // 예전에 글자 수와 글 길이가 같던 쪽만 새 길이로 맞춘다(line_sizes 가 크기를 쓰는 조건 유지)
+                        let raw_len = raw_text.chars().count();
+                        if pt.n_chars as usize == raw_len {
+                            pt.n_chars = fixed.sizes.len() as i32;
+                        }
+                        pt.text = fixed.text;
+                        if want_sizes {
+                            pt.sizes = Some(fixed.sizes);
+                        }
+                        chars = Some(fixed.chars);
+                    }
+                    None => {
+                        pt.text = raw_text;
+                        if want_sizes {
+                            pt.sizes = Some(raw_sizes);
+                        }
+                    }
+                }
+                //==============================================================
                 // 표 검출 실패는 본문 추출을 막지 않는다 — 빈 목록이면 기존처럼 줄만 남는다
                 if want_tables && !pt.text.is_empty() {
-                    pt.tables = page_tables(&a, page, tp, pt.n_chars, &pt.text);
+                    pt.tables = page_tables(&a, page, chars);  // [bong][2026-12-02] 새 글 기준 글자 위치를 넘긴다
                 }
                 (a.text_close)(tp);
             }
@@ -527,7 +557,8 @@ pub fn sort_extra(v: &mut [ExtraText]) {
 //   글자 위치를 읽어 표를 만든다.
 // -out: 표 목록 — pdfium 호출 실패·글자 위치 불일치면 빈 목록
 //------------------------------------------------------------------
-unsafe fn page_tables(a: &Api, page: Page, tp: TextPage, n_chars: i32, text: &str)
+// [bong][2026-12-02] 글자 위치는 순서를 바로잡은 새 글 기준으로 받는다(fix_reading_order) — None 이면 표 없음
+unsafe fn page_tables(a: &Api, page: Page, chars: Option<Vec<crate::docmodel::pdftable::CharPos>>)
                       -> Vec<crate::docmodel::pdftable::Table> {
     use crate::docmodel::pdftable as T;
     let (mut h, mut v) = (vec![], vec![]);
@@ -543,7 +574,7 @@ unsafe fn page_tables(a: &Api, page: Page, tp: TextPage, n_chars: i32, text: &st
     if comps.is_empty() {
         return vec![];
     }
-    match page_chars(a, tp, n_chars, text) {
+    match chars {
         Some(chars) => T::tables_from(&comps, &chars),
         None => vec![],
     }
@@ -763,36 +794,99 @@ pub fn page_count(data: &[u8]) -> Result<usize, String> {
 }
 
 //------------------------------------------------------------------
-// 쪽 글자 위치 읽기 (Python pdftable._page_chars)
-//=> pdfium 글자 번호와 쪽 글(text)의 글자 위치를 맞춰 가며 좌표를 읽는다. pdfium 은 UTF-16
+// 쪽 글자 상자 읽기 (예전 page_chars — Python pdftable._page_chars 와 같은 맞추기)
+//=> pdfium 글자 번호와 쪽 글(text)의 글자 위치를 맞춰 가며 상자를 읽는다. pdfium 은 UTF-16
 //   단위로 세서 기본 평면 밖 글자는 두 번호(상·하위 서로게이트)를 차지하지만 글에서는 한
 //   글자다 — 하위 번호는 건너뛴다. 끝까지 맞춰 봐서 길이가 다르면 위치를 믿을 수 없어 None.
-// -out: 글자 위치 목록(줄바꿈 제외) / 맞출 수 없거나 글자 상자 실패면 None
+// [bong][2026-12-02] 표 검출만 쓰던 page_chars 를 순서 바로잡기용으로 넓힘 — 상자 전체 · 만든 글자 표시 · 글자 번호까지 돌려준다
+//
+// -in: tp = 텍스트 페이지 / n = 글자 수(count_chars) / text = 쪽 글
+//
+// -out: (글 위치마다 상자(줄바꿈은 None), 글 위치마다 pdfium 글자 번호)
+// -out: error = 맞출 수 없거나 글자 상자 실패면 None
 //------------------------------------------------------------------
-unsafe fn page_chars(a: &Api, tp: TextPage, n: i32, text: &str) -> Option<Vec<crate::docmodel::pdftable::CharPos>> {
-    let txt: Vec<char> = text.chars().collect();
-    let mut out = vec![];
+unsafe fn page_glyphs(a: &Api, tp: TextPage, n: i32, text: &[char])
+                      -> Option<(Vec<Option<crate::docmodel::pdforder::Glyph>>, Vec<i32>)> {
+    use crate::docmodel::pdforder::Glyph;
+    let mut glyphs: Vec<Option<Glyph>> = Vec::with_capacity(text.len());
+    let mut index_of: Vec<i32> = Vec::with_capacity(text.len());
     let (mut i, mut pos) = (0i32, 0usize);
     while i < n {
-        if pos >= txt.len() {
+        if pos >= text.len() {
             return None;
         }
         let u = (a.get_unicode)(tp, i);
-        let ch = txt[pos];
-        if ch != '\r' && ch != '\n' {
+        let ch = text[pos];
+        if ch == '\r' || ch == '\n' {
+            glyphs.push(None); // 줄바꿈은 상자 없음
+        } else {
             let (mut l, mut r, mut b, mut t) = (0f64, 0f64, 0f64, 0f64);
             if (a.get_char_box)(tp, i, &mut l, &mut r, &mut b, &mut t) == 0 {
                 return None;
             }
             let (mut x, mut y) = (0f64, 0f64);
             (a.get_char_origin)(tp, i, &mut x, &mut y);
-            out.push(crate::docmodel::pdftable::CharPos { ch, cx: (l + r) / 2.0, y, pos });
+            let generated = (a.is_generated)(tp, i) == 1; // pdfium 이 만든 글자(낱말 사이 공백 등)
+            glyphs.push(Some(Glyph { ch, l, r, b, t, oy: y, generated }));
         }
+        index_of.push(i);
         // 상위 서로게이트면 다음 번호(하위)는 같은 글자 — 건너뛴다
         i += if (0xD800..0xDC00).contains(&u) { 2 } else { 1 };
         pos += 1;
     }
-    if pos == txt.len() { Some(out) } else { None }
+    if pos == text.len() { Some((glyphs, index_of)) } else { None }
+}
+
+//------------------------------------------------------------------
+// 순서를 바로잡은 쪽 글 묶음
+// -필드: text  = 새 쪽 글
+// -필드: sizes = 새 글 글자 위치마다 글꼴 크기(다시 만든 공백은 0)
+// -필드: chars = 표 검출용 글자 위치(줄바꿈 제외, pos 는 새 글 기준)
+//------------------------------------------------------------------
+struct FixedPage {
+    text: String,
+    sizes: Vec<f64>,
+    chars: Vec<crate::docmodel::pdftable::CharPos>,
+}
+
+//------------------------------------------------------------------
+// [bong][2026-12-02] 쪽 글 읽기 순서 바로잡기 — pdfium 상자를 읽어 docmodel::pdforder 로 넘긴다
+//=> 1) 글 위치마다 상자 · pdfium 글자 번호 읽기(page_glyphs)
+//   2) 줄마다 x 순서로 다시 놓기 + NBSP 공백 정리(pdforder::reorder_page)
+//   3) 글꼴 크기 · 표 글자 위치를 새 글 위치로 옮기기
+//
+// -in: tp = 텍스트 페이지 / n = 글자 수 / raw_text = pdfium 쪽 글 / raw_sizes = 글자 번호 순 글꼴 크기
+//
+// -out: Some(FixedPage) / 위치를 맞출 수 없으면 None(예전 글 그대로 쓴다)
+//------------------------------------------------------------------
+unsafe fn fix_reading_order(a: &Api, tp: TextPage, n: i32, raw_text: &str, raw_sizes: &[f64]) -> Option<FixedPage> {
+    use crate::docmodel::pdftable::CharPos;
+    // 1) 상자 읽기
+    let raw_chars: Vec<char> = raw_text.chars().collect();
+    let (glyphs, index_of) = page_glyphs(a, tp, n, &raw_chars)?;
+
+    // 2) 줄마다 바로잡기
+    let reordered = crate::docmodel::pdforder::reorder_page(&raw_chars, &glyphs);
+
+    // 3) 새 글 · 글꼴 크기 · 표 글자 위치 만들기
+    let mut text = String::with_capacity(raw_text.len());
+    let mut sizes: Vec<f64> = Vec::with_capacity(reordered.len());
+    let mut chars: Vec<CharPos> = Vec::with_capacity(reordered.len());
+    for (new_pos, out_char) in reordered.iter().enumerate() {
+        text.push(out_char.ch);
+        // 옛 글자면 그 글자 번호의 크기, 다시 만든 공백이면 0(공백은 크기 계산에서 빠진다)
+        let size = match out_char.src {
+            Some(old_pos) => raw_sizes.get(index_of[old_pos] as usize).copied().unwrap_or(0.0),
+            None => 0.0,
+        };
+        sizes.push(size);
+        // 표 검출은 줄바꿈을 뺀 글자만 본다(예전 page_chars 와 같음)
+        let is_break = out_char.ch == '\r' || out_char.ch == '\n';
+        if !is_break {
+            chars.push(CharPos { ch: out_char.ch, cx: out_char.cx, y: out_char.y, pos: new_pos });
+        }
+    }
+    Some(FixedPage { text, sizes, chars })
 }
 
 //------------------------------------------------------------------
@@ -992,3 +1086,4 @@ mod tests {
         assert_eq!(clean_extra("  가\r\n나\r다 \n"), "가\n나\n다");
     }
 }
+
