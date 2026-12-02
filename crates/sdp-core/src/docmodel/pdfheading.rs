@@ -177,6 +177,27 @@ static TOC_LINE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:\.{3,}|(?:\.\s){3,}\
 // -in : text = '(2) 생태계 기술동향'
 // -out: Some(7)
 //------------------------------------------------------------------
+//------------------------------------------------------------------
+// [bong][2026-12-02] 수준 매기기용 사다리 열쇠 — 순위 × 10 + 여러 단 번호의 덧단 수
+//=> `3.3` 과 `3.2.3` 이 같은 순위(3)라 한 쪽에 같이 나오면 같은 수준이 되던 것(영문 정답지 att_p5 · gpt3_p13).
+//   여러 단 번호(순위 3)는 단이 하나 늘 때마다 열쇠를 1 키운다: `1.1`=30, `1.1.1`=31, `1.1.1.1`=32.
+//   다른 순위(가. = 40 …)와 섞이지 않게 10 을 곱한다(덧단은 최대 2).
+// -in : text = 제목 글 / rank = ladder_rank 결과
+// -out: 열쇠(작을수록 위)
+//------------------------------------------------------------------
+fn ladder_key(text: &str, rank: i64) -> i64 {
+    let mut key = rank * 10;
+    if rank == 3 {
+        let number = MULTI_NUMBER.find(text).map(|m| m.as_str()).unwrap_or(""); // 앞 번호 덩어리(`3.2.3`)
+        let separators = number.trim_end_matches('.').matches(|c: char| c == '.' || c == '-').count(); // 단 구분자 수
+        let extra = separators.saturating_sub(1).min(2) as i64; // 두 단(`1.1`)이 기본 — 그보다 늘어난 단 수
+        key += extra;
+    }
+    key
+}
+// 여러 단 번호 덩어리 — `3.2.3` · `2-1` · `4.3.2.`
+static MULTI_NUMBER: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\d{1,2}(?:[.-]\d{1,2}){1,3}\.?").unwrap());
+
 pub fn ladder_rank(text: &str) -> Option<i64> {
     for (rank, pattern) in LADDER.iter() {
         if pattern.is_match(text) {
@@ -1092,6 +1113,13 @@ fn neighbor<'a>(lines: &[LineIn], units: &'a [Unit], unit_no: usize, step: i32) 
 // -out: 수준 목록(heads 와 같은 순서)
 //------------------------------------------------------------------
 fn assign_levels(lines: &[LineIn], units: &[Unit], heads: &[(usize, Option<i64>, Option<i64>)], _styles: &DocStyles) -> Vec<i64> {
+    // 0) [bong][2026-12-02] 순위를 사다리 열쇠로 바꿔 둔다 — 여러 단 번호는 단 수만큼 더 깊게(ladder_key)
+    let mut keyed: Vec<(usize, Option<i64>, Option<i64>)> = Vec::with_capacity(heads.len());
+    for (unit_no, rank, depth) in heads {
+        let key = rank.map(|r| ladder_key(&units[*unit_no].text, r));
+        keyed.push((*unit_no, key, *depth));
+    }
+    let heads = &keyed;
     // 1) 문서에 나온 사다리 순위 → 1부터 다시 번호
     let mut ranks: Vec<i64> = vec![];
     for (_, rank, depth) in heads {
@@ -1230,6 +1258,16 @@ mod tests {
     }
 
     // 번호 사다리 — 각 단의 순위
+    // [bong][2026-12-02] 여러 단 번호는 단이 늘수록 열쇠가 커진다(더 깊은 수준)
+    #[test]
+    fn ladder_key_deeper_numbers() {
+        assert_eq!(ladder_key("3.3 Position-wise Feed-Forward Networks", 3), 30);
+        assert_eq!(ladder_key("3.2.3 Applications of Attention", 3), 31);
+        assert_eq!(ladder_key("4.3.2.1 Detail", 3), 32);
+        assert_eq!(ladder_key("2-1 시장", 3), 30);
+        assert_eq!(ladder_key("1. 개요", 2), 20);
+    }
+
     #[test]
     fn ladder_ranks() {
         assert_eq!(ladder_rank("Ⅱ. 조사 결과"), Some(1));

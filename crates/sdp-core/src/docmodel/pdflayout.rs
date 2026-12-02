@@ -38,6 +38,36 @@ pub struct LineBox {
 }
 
 //------------------------------------------------------------------
+// [bong][2026-12-02] 세로 글 줄 찾기 — 여백에 세워 찍은 글(arXiv 도장 등)
+//=> 줄 높이가 보통 줄(가운데값)의 VERTICAL_TEXT_RATIO 배를 넘고, 폭보다 높으면 세로 글로 본다.
+//   읽기 순서(맨 뒤로 보냄)와 제목 판정(빼기 — 영문 정답지 att_p1 · bert_p1 의 arXiv 도장)이 같이 쓴다.
+// -in : boxes = 줄마다 상자(None 은 세로 글 아님)
+// -out: 줄마다 true = 세로 글
+//------------------------------------------------------------------
+pub fn vertical_text_lines(boxes: &[Option<LineBox>]) -> Vec<bool> {
+    // 1) 보통 줄 높이 = 상자 있는 줄 높이의 가운데값
+    let mut heights: Vec<f64> = Vec::new();
+    for b in boxes.iter().flatten() {
+        heights.push(b.top - b.bottom);
+    }
+    heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let usual = if heights.is_empty() { 0.0 } else { heights[heights.len() / 2] };
+    // 2) 줄마다 판정
+    let mut flags: Vec<bool> = Vec::with_capacity(boxes.len());
+    for b in boxes {
+        let is_vertical = match b {
+            Some(b) => {
+                let h = b.top - b.bottom;                         // 줄 높이
+                h > usual * VERTICAL_TEXT_RATIO && h > (b.x1 - b.x0) // 보통 줄보다 훨씬 높고 폭보다 높음
+            }
+            None => false,
+        };
+        flags.push(is_vertical);
+    }
+    flags
+}
+
+//------------------------------------------------------------------
 // 줄 순서 만들기 (진입점)
 // -in : boxes = 줄마다 상자(상자 없는 줄은 None — 맨 뒤에 원래 순서로 붙인다)
 // -out: 줄 번호 순서(boxes 와 같은 개수)
@@ -45,16 +75,9 @@ pub struct LineBox {
 pub fn order_lines(boxes: &[Option<LineBox>]) -> Vec<usize> {
     let with_box: Vec<usize> = (0..boxes.len()).filter(|&i| boxes[i].is_some()).collect();
     // [bong][2026-12-02] 세로 글(여백에 쪽 높이만큼 세운 글)은 빼서 맨 뒤로 — 가로 자르기를 모두 막았다(dev 185)
-    let mut heights: Vec<f64> = with_box.iter().map(|&i| { let b = boxes[i].unwrap(); b.top - b.bottom }).collect();
-    heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let usual = if heights.is_empty() { 0.0 } else { heights[heights.len() / 2] };
-    let is_vertical_text = |i: usize| -> bool {
-        let b = boxes[i].unwrap();
-        let h = b.top - b.bottom;
-        h > usual * VERTICAL_TEXT_RATIO && h > (b.x1 - b.x0)
-    };
-    let normal: Vec<usize> = with_box.iter().copied().filter(|&i| !is_vertical_text(i)).collect();
-    let vertical: Vec<usize> = with_box.iter().copied().filter(|&i| is_vertical_text(i)).collect();
+    let vertical_flags = vertical_text_lines(boxes); // 줄마다 세로 글인지
+    let normal: Vec<usize> = with_box.iter().copied().filter(|&i| !vertical_flags[i]).collect();
+    let vertical: Vec<usize> = with_box.iter().copied().filter(|&i| vertical_flags[i]).collect();
     let mut out: Vec<usize> = Vec::with_capacity(boxes.len());
     cut(boxes, normal, &mut out);
     out.extend(vertical);

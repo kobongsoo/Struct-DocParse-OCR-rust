@@ -338,12 +338,18 @@ fn heading_inputs(pages: &[Vec<String>], raw_pages: &[crate::pdfium::PageText], 
         let no = pi as i64 + 1;
         let styles = &raw_pages[pi].lines;
         let zone = edge_zone(lines);
+        // [bong][2026-12-02] 세로 글 줄(여백의 arXiv 도장 등)은 제목 판정에서 뺀다 — 영문 정답지 att_p1 · bert_p1
+        let line_boxes: Vec<Option<super::pdflayout::LineBox>> = styles.iter().map(|s| s.as_ref().map(|s| super::pdflayout::LineBox {
+            x0: s.x0 as f64, x1: s.x1 as f64, top: s.top as f64, bottom: s.bottom as f64,
+        })).collect(); // 글자층 줄 상자(모양 없는 줄은 None)
+        let vertical_flags = super::pdflayout::vertical_text_lines(&line_boxes); // 줄마다 세로 글인지
         for (j, ln) in lines.iter().enumerate() {
             let text = pyutil::strip(ln).to_string();
             // 줄 모양 — 글자층 줄이고 모양을 읽었을 때만
             let style = if j < ocr_from[pi] { styles.get(j).cloned().flatten() } else { None };
             let is_ocr = j >= ocr_from[pi];
-            let skip = is_ocr || edge_skip(&text, edge.get(&(no, j)).copied(), zone.contains(&j), &key_pages, n_pages);
+            let is_vertical = vertical_flags.get(j).copied().unwrap_or(false); // [bong][2026-12-02] 세로 글 줄
+            let skip = is_ocr || is_vertical || edge_skip(&text, edge.get(&(no, j)).copied(), zone.contains(&j), &key_pages, n_pages);
             out.push(super::pdfheading::LineIn { page: no, idx: j, text, style, skip });
         }
     }

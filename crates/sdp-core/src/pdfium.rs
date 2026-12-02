@@ -976,6 +976,10 @@ unsafe fn line_style(a: &Api, tp: TextPage, geom: &crate::docmodel::pdforder::Li
     let mut bold_votes: i32 = 0;   // 굵다 표
     let mut known_votes: i32 = 0;  // 굵기를 알아낸 표
     let mut font: u32 = 0;
+    let mut first_bold: Option<bool> = None; // [bong][2026-12-02] 첫 표본 글자가 굵은지(모르면 None)
+    let mut last_bold: Option<bool> = None;  // [bong][2026-12-02] 끝 표본 글자가 굵은지(모르면 None)
+    let mut last_is_letter = false;          // [bong][2026-12-02] 끝 표본 글자가 문자인지(각주 번호 · 기호 아님)
+    let n_samples = geom.samples.len();
     for (k, old_pos) in geom.samples.iter().enumerate() {
         let index = index_of[*old_pos];
         let (name, flags) = font_name(a, tp, index);
@@ -984,17 +988,38 @@ unsafe fn line_style(a: &Api, tp: TextPage, geom: &crate::docmodel::pdforder::Li
         let force_bold = flags >= 0 && (flags & (1 << 18)) != 0;
         let name_bold = is_bold_name(&name);
         let knows = weight > 0 || !name.is_empty() || flags >= 0;
+        let is_bold = weight >= 600 || name_bold || force_bold; // 이 글자가 굵은지
         if knows {
             known_votes += 1;
-            if weight >= 600 || name_bold || force_bold {
+            if is_bold {
                 bold_votes += 1;
             }
+            if k == 0 {
+                first_bold = Some(is_bold);
+            }
+            if k + 1 == n_samples {
+                last_bold = Some(is_bold);
+            }
+        }
+        if k + 1 == n_samples {
+            let code = (a.get_unicode)(tp, index);
+            last_is_letter = char::from_u32(code).map(|c| c.is_alphabetic()).unwrap_or(false);
         }
         if k == 0 {
             font = fnv1a(&name);
         }
     }
-    let bold = if known_votes == 0 { None } else { Some(bold_votes * 2 > known_votes) };
+    let mut bold = if known_votes == 0 { None } else { Some(bold_votes * 2 > known_votes) };
+    //==============================================================
+    // [bong][2026-12-02] 굵은 라벨 + 같은 줄 본문(run-in) — `Next Sentence Prediction The next sentence …`
+    //=> 굵은 라벨이 길어 표본 셋 중 둘이 굵으면 줄 전체가 굵음으로 잡혀 제목이 되던 것(영문 정답지 bert_p13).
+    //   첫 글자는 굵고 끝 글자(문자)는 보통이면 본문이 이어지는 줄이므로 굵지 않음으로 둔다.
+    //   끝이 각주 번호 · 기호(`Introduction¹`)인 제목은 끝 글자가 문자가 아니라 해당하지 않는다.
+    //==============================================================
+    let is_run_in = n_samples >= 3 && first_bold == Some(true) && last_bold == Some(false) && last_is_letter;
+    if is_run_in {
+        bold = Some(false);
+    }
     crate::docmodel::pdfheading::LineStyle {
         height: geom.height as f32,
         bold,
