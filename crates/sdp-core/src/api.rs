@@ -70,6 +70,7 @@ pub fn options_from_json(j: &Value) -> Result<config::Options, (i32, String)> {
                     match k2.as_str() {
                         "tables" => o.pdf_tables = boolv(v2, "pdf.tables")?,
                         "infer_headings" => o.pdf_infer_headings = heading_mode(v2)?, // [bong][2026-12-02] "style" · "size" · bool
+                        "boxes" => o.pdf_boxes = boolv(v2, "pdf.boxes")?,                  // [bong][2026-12-02] 상자 묶기
                         _ => return Err((EINVAL, format!("모르는 옵션: pdf.{}", k2))),
                     }
                 }
@@ -364,12 +365,16 @@ pub fn set_option(key: &str, value: &Value) -> Result<(), (i32, String)> {
             if sec == "pdf" {
                 o.pdf_tables = n.pdf_tables;
                 o.pdf_infer_headings = n.pdf_infer_headings;
+                o.pdf_boxes = n.pdf_boxes;
                 // 한쪽만 바꾸면 다른 쪽은 기본값이 아니라 지금 값을 유지해야 한다
                 if name != "tables" {
                     o.pdf_tables = cfg().pdf_tables;
                 }
                 if name != "infer_headings" {
                     o.pdf_infer_headings = cfg().pdf_infer_headings;
+                }
+                if name != "boxes" {
+                    o.pdf_boxes = cfg().pdf_boxes;
                 }
             } else {
                 match name {

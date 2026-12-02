@@ -336,3 +336,316 @@ pub fn tables_from(comps: &[(Vec<Seg>, Vec<Seg>)], chars: &[CharPos]) -> Vec<Tab
     out.sort_by(|a, b| b.bbox.3.partial_cmp(&a.bbox.3).unwrap_or(std::cmp::Ordering::Equal));
     out
 }
+
+//==============================================================
+// [bong][2026-12-02] 상자 찾기 (PDF구조개선 설계서 4-1) — 표가 아닌 닫힌 테두리 상자
+//=> 단계 상자(① 요소기술 도출 …) · 테두리 글 상자는 1열이라 build 가 표로 받지 않고 버린다.
+//   버리기 전에 한 번 더 보고 아래 조건을 모두 채우면 "상자"로 돌려준다 — pdf.rs 가 상자 글을 본문에서 빼
+//   블록 하나로 묶는다.
+//    1) 바깥 테두리가 닫힌 사각형 — 위 · 아래 가로선, 왼 · 오른 세로선이 각 변의 BOX_EDGE_COVER 이상을 덮음
+//    2) 안쪽이 1열이거나 칸이 2개 이하
+//    3) 안쪽 글자(공백 아님) ≥ BOX_MIN_CHARS
+//    4) 면적 ≤ 쪽 면적의 BOX_MAX_AREA, 높이 ≤ 쪽 높이의 BOX_MAX_HEIGHT (쪽 테두리 · 본문 전체를 감싼 틀 제외)
+//    5) 표 안에 들어 있지 않음
+//==============================================================
+pub const BOX_MIN_CHARS: usize = 10;      // 상자 안 글자가 이보다 적으면 장식(빈 칸 · 아이콘 틀)
+pub const BOX_MAX_AREA: f64 = 0.6;        // 쪽 면적의 이 비율을 넘는 틀은 쪽 테두리
+pub const BOX_MAX_HEIGHT: f64 = 0.7;      // 쪽 높이의 이 비율을 넘는 틀은 본문 전체를 감싼 틀
+pub const BOX_EDGE_COVER: f64 = 0.9;      // 바깥 변의 이 비율 이상이 선으로 덮여야 닫힌 테두리
+const BOX_MAX_CELLS: usize = 2;           // 1열이 아니면 칸이 이 수 이하일 때만 상자
+pub const BOX_EDGE_BAND: f64 = 0.12;      // 쪽 맨 위 · 아래 이 비율 띠 안에 다 든 틀은 머리말 · 꼬리말 띠(Keysight 머리말 상자) — 상자 아님
+const STRIP_MIN_WIDTH: f64 = 0.5;         // 한 줄짜리 틀이 쪽 폭의 이 비율 이상이면 그림 · 표 제목 띠(caption)
+const STRIP_MAX_CHARS: usize = 40;        // 제목 띠 글자 상한 — 넘으면 한 줄 글 상자
+const LINE_TOL: f64 = 2.0;                // 기준선 차가 이 안이면 같은 줄
+
+//------------------------------------------------------------------
+// 찾은 상자 하나
+// -필드: bbox = (x0, y0, x1, y1) PDF 좌표(y 위로 증가)
+// -필드: used = 상자 안 글자 위치(쪽 글 기준) — 본문 줄에서 뺄 글자, 상자 글을 만들 글자
+// -필드: strip = 한 줄짜리 넓은 제목 띠(차트 위 `주요 키워드 및 주요특허 분석`) — pdf.rs 가 caption 으로 낸다
+//------------------------------------------------------------------
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextBox {
+    pub bbox: (f64, f64, f64, f64),
+    pub used: BTreeSet<usize>,
+    pub strip: bool,
+}
+
+//------------------------------------------------------------------
+// 한 직선 위 선분들이 [a, b] 구간을 얼마나 덮는지(비율)
+// -in: segs = 선분 목록(좌표, 시작, 끝) / at = 직선 좌표 / a, b = 구간
+// -out: 0.0 ~ 1.0
+//------------------------------------------------------------------
+fn edge_cover(segs: &[Seg], at: f64, a: f64, b: f64) -> f64 {
+    // 1) 그 직선 위(TOL 안) 선분을 구간 안으로 자른다
+    let mut spans: Vec<(f64, f64)> = vec![];
+    for &(s, s0, s1) in segs {
+        if (s - at).abs() > TOL {
+            continue;
+        }
+        let lo = s0.max(a);
+        let hi = s1.min(b);
+        if hi > lo {
+            spans.push((lo, hi));
+        }
+    }
+    // 2) 겹치는 선분을 합쳐 덮인 길이를 잰다
+    spans.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut covered = 0.0;
+    let mut cur: Option<(f64, f64)> = None;
+    for (lo, hi) in spans {
+        cur = match cur {
+            Some((clo, chi)) if lo <= chi + TOL => Some((clo, chi.max(hi))),
+            Some((clo, chi)) => {
+                covered += chi - clo;
+                Some((lo, hi))
+            }
+            None => Some((lo, hi)),
+        };
+    }
+    if let Some((clo, chi)) = cur {
+        covered += chi - clo;
+    }
+    let length = (b - a).max(1e-6);
+    covered / length
+}
+
+//------------------------------------------------------------------
+// 선 묶음 하나가 상자인지 보고, 상자면 TextBox
+// -in: h, v = 가로 · 세로선 / chars = 쪽 글자 / tables = 이미 찾은 표 / page_w, page_h = 쪽 크기(pt)
+// -out: Some(TextBox) / 상자가 아니면 None
+//------------------------------------------------------------------
+fn box_of(h: &[Seg], v: &[Seg], chars: &[CharPos], tables: &[Table], page_w: f64, page_h: f64) -> Option<TextBox> {
+    // 1) 바깥 범위
+    let x0 = v.iter().map(|s| s.0).fold(f64::MAX, f64::min);
+    let x1 = v.iter().map(|s| s.0).fold(f64::MIN, f64::max);
+    let y0 = h.iter().map(|s| s.0).fold(f64::MAX, f64::min);
+    let y1 = h.iter().map(|s| s.0).fold(f64::MIN, f64::max);
+    let width = x1 - x0;
+    let height = y1 - y0;
+    if width <= MIN_SEG || height <= MIN_SEG {
+        return None;
+    }
+    // 2) 크기 — 쪽 테두리 · 본문 전체 틀 제외 (쪽 크기를 모르면 이 조건은 건너뛴다)
+    if page_w > 0.0 && page_h > 0.0 {
+        let too_big = width * height > page_w * page_h * BOX_MAX_AREA;
+        let too_tall = height > page_h * BOX_MAX_HEIGHT;
+        if too_big || too_tall {
+            return None;
+        }
+        // 머리말 · 꼬리말 띠 안의 틀(쪽마다 되풀이되는 머리말 상자)
+        let in_top_band = y0 >= page_h * (1.0 - BOX_EDGE_BAND);
+        let in_bottom_band = y1 <= page_h * BOX_EDGE_BAND;
+        if in_top_band || in_bottom_band {
+            return None;
+        }
+    }
+    // 3) 닫힌 테두리 — 네 변이 모두 선으로 덮임
+    let closed = edge_cover(h, y0, x0, x1) >= BOX_EDGE_COVER
+        && edge_cover(h, y1, x0, x1) >= BOX_EDGE_COVER
+        && edge_cover(v, x0, y0, y1) >= BOX_EDGE_COVER
+        && edge_cover(v, x1, y0, y1) >= BOX_EDGE_COVER;
+    if !closed {
+        return None;
+    }
+    // 4) 안쪽 칸 — 1열이거나 칸 2개 이하
+    let ys = cluster(&h.iter().map(|s| s.0).collect::<Vec<_>>());
+    let xs = cluster(&v.iter().map(|s| s.0).collect::<Vec<_>>());
+    let n_cols = xs.len().saturating_sub(1);
+    let n_rows = ys.len().saturating_sub(1);
+    let one_column = n_cols <= 1;
+    if !one_column && n_cols * n_rows > BOX_MAX_CELLS {
+        return None;
+    }
+    // 5) 표 안에 든 틀이 아님
+    for t in tables {
+        let (tx0, ty0, tx1, ty1) = t.bbox;
+        let inside = x0 >= tx0 - TOL && x1 <= tx1 + TOL && y0 >= ty0 - TOL && y1 <= ty1 + TOL;
+        if inside {
+            return None;
+        }
+    }
+    // 6) 안쪽 글자 — 가로는 글자 상자 가운데, 세로는 기준선(표 셀과 같은 규칙)
+    let mut used: BTreeSet<usize> = BTreeSet::new();
+    let mut ink: usize = 0;
+    let mut digits: usize = 0;
+    for cp in chars {
+        let inside = x0 <= cp.cx && cp.cx <= x1 && y0 <= cp.y && cp.y <= y1;
+        if !inside {
+            continue;
+        }
+        used.insert(cp.pos);
+        if !pyutil::is_space(cp.ch) && cp.ch != '\u{fffe}' && cp.ch != '\u{ffff}' {
+            ink += 1;
+            if cp.ch.is_ascii_digit() {
+                digits += 1;
+            }
+        }
+    }
+    if ink < BOX_MIN_CHARS {
+        return None;
+    }
+    // 숫자가 절반 이상이면 차트 수치 틀(`4,350.3 4,139.6 3,218.1`) — 상자 아님
+    if digits * 2 >= ink {
+        return None;
+    }
+    // 7) 한 줄짜리 틀 — 넓고 짧으면 그림 · 표 제목 띠, 좁으면 그림 속 칸(상자 아님 — 본문 줄로 둔다)
+    let mut baselines: Vec<f64> = vec![];
+    for cp in chars {
+        if used.contains(&cp.pos) && !pyutil::is_space(cp.ch) {
+            baselines.push(cp.y);
+        }
+    }
+    let lowest = baselines.iter().cloned().fold(f64::MAX, f64::min);
+    let highest = baselines.iter().cloned().fold(f64::MIN, f64::max);
+    let one_line = highest - lowest <= LINE_TOL;
+    let mut strip = false;
+    if one_line {
+        let wide = page_w <= 0.0 || width >= page_w * STRIP_MIN_WIDTH;
+        if !wide || ink > STRIP_MAX_CHARS {
+            return None;
+        }
+        strip = true;
+    }
+    Some(TextBox { bbox: (x0, y0, x1, y1), used, strip })
+}
+
+//------------------------------------------------------------------
+// 표 후보들 → 상자 (진입점)
+//=> 표로 받은 후보와 표 안쪽은 빼고, 남은 후보 중 상자 조건을 채운 것만. 위(y 큰 쪽) → 왼쪽 순서
+//   상자끼리 겹치면(안쪽 상자 · 겹친 틀) 큰 것 하나만 남긴다 — 같은 글자가 두 상자에 들어가지 않게
+//
+// -in: comps = components 결과 / chars = 쪽 글자 / tables = tables_from 결과 / page_w, page_h = 쪽 크기
+// -out: 상자 목록
+//------------------------------------------------------------------
+pub fn boxes_from(comps: &[(Vec<Seg>, Vec<Seg>)], chars: &[CharPos], tables: &[Table], page_w: f64, page_h: f64) -> Vec<TextBox> {
+    // 1) 후보마다 상자 판정
+    let mut found: Vec<TextBox> = vec![];
+    for (h, v) in comps {
+        if let Some(b) = box_of(h, v, chars, tables, page_w, page_h) {
+            found.push(b);
+        }
+    }
+    // 2) 글자를 나눠 가지는 상자는 큰 것(글자 많은 것)만
+    found.sort_by(|a, b| b.used.len().cmp(&a.used.len()));
+    let mut kept: Vec<TextBox> = vec![];
+    for b in found {
+        let shares = kept.iter().any(|k| k.used.iter().any(|p| b.used.contains(p)));
+        if !shares {
+            kept.push(b);
+        }
+    }
+    // 3) 위 → 왼쪽 순서
+    kept.sort_by(|a, b| {
+        let by_top = b.bbox.3.partial_cmp(&a.bbox.3).unwrap_or(std::cmp::Ordering::Equal);
+        by_top.then(a.bbox.0.partial_cmp(&b.bbox.0).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    kept
+}
+
+#[cfg(test)]
+mod box_tests {
+    use super::*;
+
+    // 사각형 테두리(가로 2 · 세로 2) + 가운데 가로 구분선
+    fn frame(x0: f64, y0: f64, x1: f64, y1: f64, mid: Option<f64>) -> (Vec<Seg>, Vec<Seg>) {
+        let mut h = vec![(y0, x0, x1), (y1, x0, x1)];
+        if let Some(m) = mid {
+            h.push((m, x0, x1));
+        }
+        let v = vec![(x0, y0, y1), (x1, y0, y1)];
+        (h, v)
+    }
+
+    // 글자 n 개를 (x, y) 부터 가로로 늘어놓기(pos 는 from 부터)
+    fn text_at(x: f64, y: f64, n: usize, from: usize) -> Vec<CharPos> {
+        (0..n).map(|k| CharPos { ch: '가', cx: x + k as f64 * 10.0, y, pos: from + k }).collect()
+    }
+
+    // 1열 단계 상자(제목 칸 + 글 칸)는 상자, 글자는 상자 안 것만
+    #[test]
+    fn one_column_frame_is_box() {
+        let comps = vec![frame(58.0, 517.0, 161.0, 613.0, Some(581.0))];
+        let mut chars = text_at(65.0, 590.0, 6, 0);    // 제목 칸
+        chars.extend(text_at(65.0, 550.0, 8, 6));      // 글 칸
+        chars.extend(text_at(300.0, 550.0, 5, 14));    // 상자 밖
+        let boxes = boxes_from(&comps, &chars, &[], 595.0, 842.0);
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0].used.len(), 14);
+        assert!(!boxes[0].used.contains(&14));
+    }
+
+    // 글자가 10자 미만인 틀은 장식 — 상자 아님
+    #[test]
+    fn small_text_frame_is_not_box() {
+        let comps = vec![frame(58.0, 500.0, 161.0, 600.0, None)];
+        let chars = text_at(65.0, 550.0, 5, 0);
+        assert!(boxes_from(&comps, &chars, &[], 595.0, 842.0).is_empty());
+    }
+
+    // 쪽 거의 전체를 감싼 틀은 쪽 테두리 — 상자 아님
+    #[test]
+    fn page_frame_is_not_box() {
+        let comps = vec![frame(20.0, 20.0, 575.0, 820.0, None)];
+        let chars = text_at(65.0, 550.0, 30, 0);
+        assert!(boxes_from(&comps, &chars, &[], 595.0, 842.0).is_empty());
+    }
+
+    // 막대 차트처럼 세로선이 여럿인 격자(칸 3개↑)는 상자 아님
+    #[test]
+    fn multi_column_grid_is_not_box() {
+        let h = vec![(500.0, 50.0, 350.0), (600.0, 50.0, 350.0)];
+        let v = vec![(50.0, 500.0, 600.0), (150.0, 500.0, 600.0), (250.0, 500.0, 600.0), (350.0, 500.0, 600.0)];
+        let chars = text_at(60.0, 550.0, 20, 0);
+        assert!(boxes_from(&[(h, v)], &chars, &[], 595.0, 842.0).is_empty());
+    }
+
+    // 한쪽 변이 열린 틀(세로선이 반만 있음)은 닫힌 상자가 아님
+    #[test]
+    fn open_frame_is_not_box() {
+        let h = vec![(500.0, 50.0, 300.0), (600.0, 50.0, 300.0)];
+        let v = vec![(50.0, 500.0, 600.0), (300.0, 500.0, 540.0)];
+        let chars = text_at(60.0, 550.0, 20, 0);
+        assert!(boxes_from(&[(h, v)], &chars, &[], 595.0, 842.0).is_empty());
+    }
+
+    // 표 안에 든 틀은 상자가 아니다(표 칸이 상자로 다시 잡히지 않게)
+    #[test]
+    fn frame_inside_table_is_not_box() {
+        let comps = vec![frame(60.0, 510.0, 160.0, 590.0, None)];
+        let chars = text_at(65.0, 550.0, 12, 0);
+        let table = Table { rows: vec![], bbox: (50.0, 500.0, 400.0, 700.0), used: BTreeSet::new() };
+        assert!(boxes_from(&comps, &chars, &[table], 595.0, 842.0).is_empty());
+    }
+
+    // 숫자 위주 틀(차트 수치)은 상자 아님
+    #[test]
+    fn number_frame_is_not_box() {
+        let comps = vec![frame(90.0, 280.0, 400.0, 420.0, None)];
+        let chars: Vec<CharPos> = "4,350.3 4,139.6 3,218.1".chars().enumerate()
+            .map(|(k, ch)| CharPos { ch, cx: 100.0 + k as f64 * 8.0, y: 350.0 + (k / 8) as f64 * 20.0, pos: k }).collect();
+        assert!(boxes_from(&comps, &chars, &[], 595.0, 842.0).is_empty());
+    }
+
+    // 쪽 맨 위 띠 안의 틀(머리말 상자)은 상자 아님
+    #[test]
+    fn header_band_frame_is_not_box() {
+        let comps = vec![frame(72.0, 760.0, 540.0, 800.0, None)];
+        let mut chars = text_at(80.0, 785.0, 12, 0);
+        chars.extend(text_at(80.0, 770.0, 12, 12));
+        assert!(boxes_from(&comps, &chars, &[], 595.0, 842.0).is_empty());
+    }
+
+    // 한 줄짜리 넓은 틀은 제목 띠(strip), 한 줄짜리 좁은 틀은 상자 아님
+    #[test]
+    fn one_line_frames() {
+        let wide = vec![frame(58.0, 600.0, 540.0, 623.0, None)];
+        let chars = text_at(200.0, 608.0, 12, 0);
+        let boxes = boxes_from(&wide, &chars, &[], 595.0, 842.0);
+        assert_eq!(boxes.len(), 1);
+        assert!(boxes[0].strip);
+        let narrow = vec![frame(100.0, 140.0, 240.0, 156.0, None)];
+        let chars = text_at(105.0, 147.0, 12, 0);
+        assert!(boxes_from(&narrow, &chars, &[], 595.0, 842.0).is_empty());
+    }
+}

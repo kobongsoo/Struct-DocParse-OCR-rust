@@ -150,6 +150,8 @@ pub fn extract_keep(path: &str, title: &str, keep: Option<&dyn Fn(usize, usize) 
     let mut pages: Vec<Vec<String>> = vec![];
     let mut sizes: Vec<Vec<Option<f64>>> = vec![];
     let mut anchors: Vec<BTreeMap<usize, Vec<Vec<Vec<String>>>>> = vec![];
+    // [bong][2026-12-02] 쪽마다 상자 블록 자리 — {줄 번호: [상자 글, …]} (설계서 4-2 · 4-3)
+    let mut box_anchors: Vec<BTreeMap<usize, Vec<(String, bool)>>> = vec![];
     // 쪽마다 OCR 줄이 시작하는 줄 번호 — 이 번호부터는 OCR 출처 블록이다
     let mut ocr_from: Vec<usize> = vec![];
     // 쪽마다 본문 밖 글 — 줄 목록(pages)에 넣지 않는다: 머리말 · 꼬리말이 쪽 끝 2줄로 판정되므로
@@ -157,8 +159,19 @@ pub fn extract_keep(path: &str, title: &str, keep: Option<&dyn Fn(usize, usize) 
     let extras: Vec<Vec<String>> = raw_pages.iter().enumerate().map(|(pi, p)| page_extras(p, ocr_set.contains(&pi))).collect();
     for (pi, p) in raw_pages.iter().enumerate() {
         // 표가 있으면 표 글자를 뺀 글로 줄을 만든다(줄 수는 원문과 같다)
-        let (body, at) = if p.tables.is_empty() { (p.text.clone(), BTreeMap::new()) } else { strip_tables(&p.text, &p.tables) };
+        // [bong][2026-12-02] 상자 글자도 본문에서 뺀다(같은 글이 본문 줄과 상자에 두 번 나가지 않게)
+        let has_frames = !p.tables.is_empty() || !p.boxes.is_empty();
+        let (body, at) = if has_frames { strip_tables(&p.text, &p.tables, &p.boxes) } else { (p.text.clone(), BTreeMap::new()) };
         let mut lines: Vec<String> = split_lines(&body).into_iter().map(|l| pyutil::rstrip(&l).to_string()).collect();
+        // [bong][2026-12-02] 상자 블록 자리 · 상자 사이 흐름 화살표만 남은 줄 버리기
+        box_anchors.push(box_blocks(&p.text, &p.boxes));
+        if !p.boxes.is_empty() {
+            for line in lines.iter_mut() {
+                if is_arrow_only(line) {
+                    line.clear();
+                }
+            }
+        }
         // 글자 크기는 원문 글(p.text)로 잰다 — 줄바꿈을 그대로 두었으므로 줄 번호가 같다
         let mut sz = if infer { line_sizes(p, lines.len()) } else { vec![None; lines.len()] };
         ocr_from.push(lines.len());
@@ -215,6 +228,14 @@ pub fn extract_keep(path: &str, title: &str, keep: Option<&dyn Fn(usize, usize) 
             if let Some(tabs) = at.get(&j) {
                 for rows in tabs {
                     doc.blocks.push(Block::table(rows.clone(), 0).pg(Some(no)));
+                }
+            }
+            // [bong][2026-12-02] 이 줄에서 시작한 상자 — 상자 하나가 문단 블록 하나(줄 사이는 \n)
+            //   한 줄짜리 넓은 제목 띠는 그림 · 표 제목(caption)
+            if let Some(items) = box_anchors[pi].get(&j) {
+                for (text, is_strip) in items {
+                    let kind = if *is_strip { B::CAPTION } else { B::PARAGRAPH };
+                    doc.blocks.push(Block::new(kind, text.clone()).pg(Some(no)));
                 }
             }
             let t = pyutil::strip(ln);
@@ -385,7 +406,9 @@ fn push_extras(out: &mut Vec<Block>, texts: &[String], no: i64) {
 // -in: txt = 쪽 글 / tables = pdftable 결과
 // -out: (표 글자를 뺀 글, {줄 번호: [표 행렬, …]})
 //------------------------------------------------------------------
-fn strip_tables(txt: &str, tables: &[super::pdftable::Table]) -> (String, BTreeMap<usize, Vec<Vec<Vec<String>>>>) {
+// [bong][2026-12-02] boxes = 상자 — 상자 글자도 지운다(자리는 box_blocks 가 따로 정한다)
+fn strip_tables(txt: &str, tables: &[super::pdftable::Table], boxes: &[super::pdftable::TextBox])
+                -> (String, BTreeMap<usize, Vec<Vec<Vec<String>>>>) {
     // 첫 글자 위치 → 표 (같은 위치면 뒤의 표가 이긴다 — 파이썬 dict 와 같다)
     let mut first: HashMap<usize, &Vec<Vec<String>>> = HashMap::new();
     let mut drop: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -394,6 +417,9 @@ fn strip_tables(txt: &str, tables: &[super::pdftable::Table]) -> (String, BTreeM
             first.insert(m, &t.rows);
         }
         drop.extend(t.used.iter().copied());
+    }
+    for b in boxes {
+        drop.extend(b.used.iter().copied());
     }
     let chars: Vec<char> = txt.chars().collect();
     let mut out = String::with_capacity(txt.len());
@@ -419,6 +445,164 @@ fn strip_tables(txt: &str, tables: &[super::pdftable::Table]) -> (String, BTreeM
     }
     (out, at)
 }
+
+//==============================================================
+// [bong][2026-12-02] 상자 블록 (PDF구조개선 설계서 4-2 · 4-3)
+//==============================================================
+
+// 흐름 화살표 글자 — 상자 사이 `→` · `▶` 만 남은 줄은 버린다
+const ARROWS: &str = "→▶⇒➜➔▷►⟶➡↓▼⇨⇩↘➞";
+
+// 줄이 화살표 · 공백만으로 되어 있는지(빈 줄은 아님)
+fn is_arrow_only(line: &str) -> bool {
+    let t = pyutil::strip(line);
+    if t.is_empty() {
+        return false;
+    }
+    t.chars().all(|c| pyutil::is_space(c) || ARROWS.contains(c))
+}
+
+// 글머리 기호로 시작하는지 — 상자 안 꺾인 글머리 잇기용
+fn starts_with_bullet(line: &str) -> bool {
+    match line.chars().next() {
+        Some(c) => "•·▪Ÿ-∙○●‣◦".contains(c) || ('\u{e000}'..='\u{f8ff}').contains(&c) || ('\u{f0000}'..='\u{10fffd}').contains(&c),
+        None => false,
+    }
+}
+
+//------------------------------------------------------------------
+// 상자 하나의 글 만들기
+//=> 상자 글자를 쪽 글 순서대로 모으되, 그 사이에 줄바꿈이 있었으면 줄을 바꾸고, 상자 밖 글자가 끼어
+//   있었으면(같은 줄의 다른 상자) 띄어 쓴다. 그 뒤 글머리로 시작하지 않는 줄이 글머리 줄 바로 뒤에 오면
+//   꺾여 내려온 글머리로 보고 앞 줄에 붙인다(`•전문가위원회 전략품목별` + `요소기술 평가`).
+//
+// -in: chars = 쪽 글 글자 배열 / used = 상자 글자 위치(오름차순)
+// -out: 상자 글(줄 사이 \n) — 글이 없으면 빈 문자열
+//------------------------------------------------------------------
+fn box_text(chars: &[char], used: &std::collections::BTreeSet<usize>) -> String {
+    // 1) 줄 나누기
+    let mut lines: Vec<String> = vec![String::new()];
+    let mut prev: Option<usize> = None;
+    for &pos in used {
+        if pos >= chars.len() {
+            continue;
+        }
+        if let Some(before) = prev {
+            let between = &chars[before + 1..pos];
+            let has_break = between.iter().any(|c| *c == '\r' || *c == '\n');
+            if has_break {
+                lines.push(String::new());
+            } else if !between.is_empty() {
+                lines.last_mut().unwrap().push(' ');
+            }
+        }
+        let ch = chars[pos];
+        // 못 읽은 글자는 공백으로(하류 extract.rs 와 같은 규칙)
+        let ch = if ch == '\u{fffe}' || ch == '\u{ffff}' { ' ' } else { ch };
+        lines.last_mut().unwrap().push(ch);
+        prev = Some(pos);
+    }
+    // 2) 줄 다듬기 — 앞뒤 공백 떼기 · 겹친 공백 하나로 · 빈 줄 버리기
+    let mut cleaned: Vec<String> = vec![];
+    for line in lines {
+        let squeezed = WS.replace_all(pyutil::strip(&line), " ").to_string();
+        if !squeezed.is_empty() {
+            cleaned.push(squeezed);
+        }
+    }
+    // 3) 꺾인 글머리 잇기 — 앞 줄이 글머리로 시작하고 이 줄은 글머리 · 번호로 시작하지 않으면 앞 줄에 붙인다
+    let mut joined: Vec<String> = vec![];
+    for line in cleaned {
+        let continues = match joined.last() {
+            Some(last) => starts_with_bullet(last) && !starts_with_bullet(&line) && super::pdfheading::ladder_rank(&line).is_none(),
+            None => false,
+        };
+        if continues {
+            let last = joined.last_mut().unwrap();
+            last.push(' ');
+            last.push_str(&line);
+        } else {
+            joined.push(line);
+        }
+    }
+    joined.join("\n")
+}
+
+//------------------------------------------------------------------
+// 쪽의 상자들 → {줄 번호: [상자 글, …]}
+//=> 상자 블록은 상자 첫 글자가 있던 줄 자리에 들어간다(표와 같은 규칙). 세로 범위가 50% 이상 겹치는
+//   상자들(한 줄로 늘어선 단계 상자)은 그중 가장 앞 줄 자리에 왼쪽 → 오른쪽 순서로 모은다.
+//
+// -in: txt = 쪽 글 / boxes = 상자(pdftable::boxes_from)
+// -out: 줄 번호 → (상자 글, 제목 띠인지) 목록
+//------------------------------------------------------------------
+fn box_blocks(txt: &str, boxes: &[super::pdftable::TextBox]) -> BTreeMap<usize, Vec<(String, bool)>> {
+    let mut out: BTreeMap<usize, Vec<(String, bool)>> = BTreeMap::new();
+    if boxes.is_empty() {
+        return out;
+    }
+    let chars: Vec<char> = txt.chars().collect();
+    // 1) 글자 위치 → 줄 번호 (split_lines 와 같은 규칙: \r\n 은 하나)
+    let mut line_of: Vec<usize> = Vec::with_capacity(chars.len());
+    let mut line: usize = 0;
+    let mut k: usize = 0;
+    while k < chars.len() {
+        line_of.push(line);
+        let ch = chars[k];
+        if ch == '\r' && k + 1 < chars.len() && chars[k + 1] == '\n' {
+            line_of.push(line);
+            k += 2;
+            line += 1;
+            continue;
+        }
+        if ch == '\r' || ch == '\n' {
+            line += 1;
+        }
+        k += 1;
+    }
+    // 2) 상자마다 글 · 첫 줄
+    let mut items: Vec<(usize, &super::pdftable::TextBox, String)> = vec![];
+    for b in boxes {
+        let text = box_text(&chars, &b.used);
+        let first = b.used.iter().next().copied().unwrap_or(0);
+        if text.is_empty() || first >= line_of.len() {
+            continue;
+        }
+        items.push((line_of[first], b, text));
+    }
+    // 3) 같은 높이 대역 상자끼리 — 가장 앞 줄 자리, 왼쪽 → 오른쪽
+    let overlaps = |a: &super::pdftable::TextBox, b: &super::pdftable::TextBox| -> bool {
+        let lo = a.bbox.1.max(b.bbox.1);
+        let hi = a.bbox.3.min(b.bbox.3);
+        let shorter = (a.bbox.3 - a.bbox.1).min(b.bbox.3 - b.bbox.1).max(0.1);
+        hi - lo >= shorter * 0.5
+    };
+    let mut done = vec![false; items.len()];
+    for i in 0..items.len() {
+        if done[i] {
+            continue;
+        }
+        let mut band: Vec<usize> = vec![i];
+        for j in (i + 1)..items.len() {
+            if !done[j] && overlaps(items[i].1, items[j].1) {
+                band.push(j);
+            }
+        }
+        let anchor = band.iter().map(|&k| items[k].0).min().unwrap_or(items[i].0);
+        band.sort_by(|&a, &b| items[a].1.bbox.0.partial_cmp(&items[b].1.bbox.0).unwrap_or(std::cmp::Ordering::Equal));
+        for &k in &band {
+            done[k] = true;
+            // [디버그] SDP_DEBUG_BOXES 가 있으면 상자 범위 · 글을 표준 오류로(조율 · 표본 확인용)
+            if std::env::var_os("SDP_DEBUG_BOXES").is_some() {
+                let b = items[k].1.bbox;
+                eprintln!("BOX line{} [{:.0},{:.0},{:.0},{:.0}] {}", anchor, b.0, b.1, b.2, b.3, items[k].2.replace('\n', " ⏎ "));
+            }
+            out.entry(anchor).or_default().push((items[k].2.clone(), items[k].1.strip));
+        }
+    }
+    out
+}
+//==============================================================
 
 // 줄마다 글꼴 크기 중앙값(P-2). 글자 수와 글 길이가 다르면 그 쪽은 모름
 fn line_sizes(p: &crate::pdfium::PageText, n_lines: usize) -> Vec<Option<f64>> {
@@ -591,5 +775,45 @@ mod tests {
         push_extras(&mut out, &["가".to_string()], 3);
         assert_eq!(out.len(), 1);
         assert_eq!((out[0].kind, out[0].source, out[0].page), (B::PARAGRAPH, B::SRC_EXTRA, Some(3)));
+    }
+
+    // [bong][2026-12-02] 상자 글 — 줄바꿈은 줄로, 꺾인 글머리는 앞 줄에 붙이고, 제목 줄은 따로
+    #[test]
+    fn box_text_joins_wrapped_bullets() {
+        let txt = "② 요소기술 평가\r\n•전문가위원회 전략품목별\r\n요소기술 평가\r\n•핵심기술 선정";
+        let chars: Vec<char> = txt.chars().collect();
+        let mut used = std::collections::BTreeSet::new();
+        for (k, c) in chars.iter().enumerate() {
+            if *c != '\r' && *c != '\n' {
+                used.insert(k);
+            }
+        }
+        assert_eq!(box_text(&chars, &used), "② 요소기술 평가\n•전문가위원회 전략품목별 요소기술 평가\n•핵심기술 선정");
+    }
+
+    // [bong][2026-12-02] 같은 높이로 늘어선 상자는 가장 앞 줄 자리에 왼쪽 → 오른쪽 순서
+    #[test]
+    fn boxes_in_a_row_go_left_to_right() {
+        use super::super::pdftable::TextBox;
+        let txt = "② 평가 상자 글자들입니다\r\n① 도출 상자 글자들입니다";
+        let chars: Vec<char> = txt.chars().collect();
+        let line_break = txt.chars().position(|c| c == '\r').unwrap();
+        let first: std::collections::BTreeSet<usize> = (0..line_break).collect();
+        let second: std::collections::BTreeSet<usize> = (line_break + 2..chars.len()).collect();
+        let right = TextBox { bbox: (300.0, 500.0, 400.0, 600.0), used: first, strip: false };
+        let left = TextBox { bbox: (50.0, 500.0, 150.0, 600.0), used: second, strip: false };
+        let out = box_blocks(txt, &[right, left]);
+        assert_eq!(out.len(), 1);
+        let texts = &out[&0];
+        assert!(texts[0].0.starts_with("① 도출"));
+        assert!(texts[1].0.starts_with("② 평가"));
+    }
+
+    // [bong][2026-12-02] 화살표만 남은 줄
+    #[test]
+    fn arrow_only_lines() {
+        assert!(is_arrow_only("  →  ▶ "));
+        assert!(!is_arrow_only("→ ④ 기술로드맵 기획"));
+        assert!(!is_arrow_only(""));
     }
 }

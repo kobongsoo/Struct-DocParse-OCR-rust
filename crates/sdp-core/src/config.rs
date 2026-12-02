@@ -35,6 +35,7 @@ pub const BLOCKS_VERSION: i64 = 9;
 // -필드: pdf_tables         = PDF 테두리 표 검출
 // -필드: pdf_infer_headings = PDF 제목 판정 방식 — [bong][2026-12-02] Style(기본, 글자 모양 + 번호 패턴 점수제 · 캡션) ·
 //                             Size(0.5.1 까지의 글자 크기 1.12배 규칙) · Off(끔). JSON 값 "style" · "size" · true(= "size") · false
+// -필드: pdf_boxes          = [bong][2026-12-02] PDF 테두리 상자(표가 아닌 1열 틀) 글을 블록 하나로 묶기(기본 true)
 // -필드: extra_text         = 본문 밖 글 읽기(기본 true) — PDF 글상자(숨김 포함) · 서식 칸 값 · docx 메모 · pptx/docx SmartArt
 //                             (본문밖글읽기 설계서). false 면 0.1.x 와 같은 본문
 // -필드: cso_snf            = 문서 보안(DRM) 풀기 도구 경로(없으면 SIMPLERAG_SNF_EXE 환경변수)
@@ -73,6 +74,7 @@ pub struct Options {
     pub ocr_orient_flip: bool,
     pub pdf_tables: bool,
     pub pdf_infer_headings: HeadingMode,
+    pub pdf_boxes: bool,
     pub extra_text: bool,
     pub cso_snf: Option<String>,
     pub pdfium_path: Option<String>,
@@ -118,6 +120,8 @@ impl Default for Options {
             pdf_tables: true,
             // [bong][2026-12-02] 제목 판정 v2 기본 켬 — 꺼져 있으면 개선이 기본 사용자에게 가지 않는다(설계서 8 · 정할 것 1)
             pdf_infer_headings: HeadingMode::Style,
+            // [bong][2026-12-02] 상자 묶기 기본 켬 — 단계 상자 · 글 상자를 블록 하나로(설계서 4장 · 8장)
+            pdf_boxes: true,
             // 사이냅(snf)이 읽는 본문 밖 글을 같이 읽는다 — 두 엔진의 본문을 맞춘다(2026-11-18 사이냅 비교)
             extra_text: true,
             cso_snf: std::env::var("SIMPLERAG_SNF_EXE").ok().filter(|s| !s.is_empty()),

@@ -231,6 +231,7 @@ pub struct PageText {
     pub n_chars: i32,
     pub sizes: Option<Vec<f64>>,
     pub tables: Vec<crate::docmodel::pdftable::Table>,
+    pub boxes: Vec<crate::docmodel::pdftable::TextBox>, // [bong][2026-12-02] 표가 아닌 닫힌 테두리 상자(want_tables · pdf.boxes 일 때만)
     pub page_w: f32,
     pub page_h: f32,
     pub page_rot: i32,
@@ -275,7 +276,7 @@ pub struct ImgObj {
 impl PageText {
     // 빈 쪽(열지 않았거나 열기 실패)
     fn empty() -> PageText {
-        PageText { text: String::new(), n_chars: 0, sizes: None, tables: vec![], page_w: 0.0, page_h: 0.0, page_rot: 0, images: vec![], extra: vec![], lines: vec![] }
+        PageText { text: String::new(), n_chars: 0, sizes: None, tables: vec![], page_w: 0.0, page_h: 0.0, page_rot: 0, images: vec![], extra: vec![], lines: vec![], boxes: vec![] }
     }
 }
 
@@ -399,7 +400,11 @@ pub fn read_pages_keep(path: &str, want_sizes: bool, want_tables: bool, want_sty
                 //==============================================================
                 // 표 검출 실패는 본문 추출을 막지 않는다 — 빈 목록이면 기존처럼 줄만 남는다
                 if want_tables && !pt.text.is_empty() {
-                    pt.tables = page_tables(&a, page, chars);  // [bong][2026-12-02] 새 글 기준 글자 위치를 넘긴다
+                    // [bong][2026-12-02] 새 글 기준 글자 위치를 넘긴다 · 상자도 함께(pdf.boxes)
+                    let want_boxes = crate::config::cfg().pdf_boxes;
+                    let (tables, boxes) = page_tables(&a, page, chars, want_boxes);
+                    pt.tables = tables;
+                    pt.boxes = boxes;
                 }
                 (a.text_close)(tp);
             }
@@ -574,26 +579,37 @@ pub fn sort_extra(v: &mut [ExtraText]) {
 // -out: 표 목록 — pdfium 호출 실패·글자 위치 불일치면 빈 목록
 //------------------------------------------------------------------
 // [bong][2026-12-02] 글자 위치는 순서를 바로잡은 새 글 기준으로 받는다(fix_reading_order) — None 이면 표 없음
-unsafe fn page_tables(a: &Api, page: Page, chars: Option<Vec<crate::docmodel::pdftable::CharPos>>)
-                      -> Vec<crate::docmodel::pdftable::Table> {
+// [bong][2026-12-02] 상자(표가 아닌 닫힌 테두리)도 함께 돌려준다 — want_boxes 일 때만(설계서 4-1)
+// -out: (표 목록, 상자 목록)
+unsafe fn page_tables(a: &Api, page: Page, chars: Option<Vec<crate::docmodel::pdftable::CharPos>>, want_boxes: bool)
+                      -> (Vec<crate::docmodel::pdftable::Table>, Vec<crate::docmodel::pdftable::TextBox>) {
     use crate::docmodel::pdftable as T;
     let (mut h, mut v) = (vec![], vec![]);
     let mut n = 0usize;
     match walk_paths(a, page, false, 0, &mut h, &mut v, &mut n) {
         Ok(true) => {}
-        _ => return vec![], // 실패했거나 경로가 너무 많다(그림 쪽)
+        _ => return (vec![], vec![]), // 실패했거나 경로가 너무 많다(그림 쪽)
     }
     if h.len() < 2 || v.len() < 2 {
-        return vec![];
+        return (vec![], vec![]);
     }
     let comps = T::components(&h, &v);
     if comps.is_empty() {
-        return vec![];
+        return (vec![], vec![]);
     }
-    match chars {
-        Some(chars) => T::tables_from(&comps, &chars),
-        None => vec![],
-    }
+    let chars = match chars {
+        Some(c) => c,
+        None => return (vec![], vec![]),
+    };
+    let tables = T::tables_from(&comps, &chars);
+    // 상자 — 쪽 크기(회전 전 좌표, 글자 · 경로 좌표와 같은 공간)로 쪽 테두리를 거른다
+    let boxes = if want_boxes {
+        let (page_w, page_h) = ((a.page_width)(page) as f64, (a.page_height)(page) as f64);
+        T::boxes_from(&comps, &chars, &tables, page_w, page_h)
+    } else {
+        vec![]
+    };
+    (tables, boxes)
 }
 
 //------------------------------------------------------------------
