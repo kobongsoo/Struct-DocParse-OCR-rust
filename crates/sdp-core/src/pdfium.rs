@@ -52,6 +52,11 @@ struct Api {
     bm_get_title: unsafe extern "C" fn(*mut c_void, *mut c_void, c_ulong) -> c_ulong,       // 책갈피 제목(UTF-16LE)
     bm_get_dest: unsafe extern "C" fn(Doc, *mut c_void) -> *mut c_void,                    // 책갈피 목적지
     dest_page_index: unsafe extern "C" fn(Doc, *mut c_void) -> i32,                         // 목적지 쪽(0부터, 모르면 -1)
+    // [bong][2026-12-02] 태그 PDF 제목 표시(/H1~/H6) — 글자 → 글 객체 → 표시 이름
+    text_get_object: unsafe extern "C" fn(TextPage, i32) -> *mut c_void,                      // 글자가 속한 글 객체(없으면 null)
+    obj_count_marks: unsafe extern "C" fn(*mut c_void) -> i32,                                // 객체의 표시(marked content) 수
+    obj_get_mark: unsafe extern "C" fn(*mut c_void, c_ulong) -> *mut c_void,                  // 표시 하나
+    mark_get_name: unsafe extern "C" fn(*mut c_void, *mut c_void, c_ulong, *mut c_ulong) -> i32, // 표시 이름(UTF-16LE)
     // OCR(스캔 쪽 판정 · 쪽 그리기) 용
     page_width: unsafe extern "C" fn(Page) -> f32,
     page_height: unsafe extern "C" fn(Page) -> f32,
@@ -174,6 +179,10 @@ fn load() -> Result<Mutex<Api>, String> {
             get_char_box: sym!(b"FPDFText_GetCharBox\0"),
             get_char_origin: sym!(b"FPDFText_GetCharOrigin\0"),
             is_generated: sym!(b"FPDFText_IsGenerated\0"), // [bong][2026-12-02] 만든 공백 빼기용
+            text_get_object: sym!(b"FPDFText_GetTextObject\0"),    // [bong][2026-12-02] 태그 PDF 제목 표시
+            obj_count_marks: sym!(b"FPDFPageObj_CountMarks\0"),
+            obj_get_mark: sym!(b"FPDFPageObj_GetMark\0"),
+            mark_get_name: sym!(b"FPDFPageObjMark_GetName\0"),
             font_weight: sym!(b"FPDFText_GetFontWeight\0"),         // [bong][2026-12-02] 제목 판정 v2
             font_info: sym!(b"FPDFText_GetFontInfo\0"),
             bm_get_title: sym!(b"FPDFBookmark_GetTitle\0"),
@@ -1017,6 +1026,11 @@ unsafe fn line_style(a: &Api, tp: TextPage, geom: &crate::docmodel::pdforder::Li
         }
     }
     let mut bold = if known_votes == 0 { None } else { Some(bold_votes * 2 > known_votes) };
+    // [bong][2026-12-02] 태그 PDF 제목 표시 — 첫 표본 글자의 글 객체가 /H1~/H6 안에 있으면 그 단계
+    let tag_level = match geom.samples.first() {
+        Some(old_pos) => heading_tag_level(a, tp, index_of[*old_pos]),
+        None => None,
+    };
     //==============================================================
     // [bong][2026-12-02] 굵은 라벨 + 같은 줄 본문(run-in) — `Next Sentence Prediction The next sentence …`
     //=> 굵은 라벨이 길어 표본 셋 중 둘이 굵으면 줄 전체가 굵음으로 잡혀 제목이 되던 것(영문 정답지 bert_p13).
@@ -1035,7 +1049,47 @@ unsafe fn line_style(a: &Api, tp: TextPage, geom: &crate::docmodel::pdforder::Li
         x1: geom.x1 as f32,
         top: geom.top as f32,
         bottom: geom.bottom as f32,
+        tag_level,
     }
+}
+
+//------------------------------------------------------------------
+// [bong][2026-12-02] 글자가 태그 PDF 제목 표시(/H1~/H6) 안에 있으면 그 단계
+//=> Word 등에서 태그를 달아 내보낸 PDF 는 제목 줄을 `/H2 <</MCID 2>> BDC … EMC` 로 감싼다.
+//   번호가 그림으로 박혀(NIST IR 8473) 번호 사다리로 단을 못 나누는 문서도 이 표시로 단을 나눌 수 있다.
+// -in : tp = 글 쪽 / index = 글자 번호(pdfium)
+// -out: Some(1~6) / 표시가 없거나 못 읽으면 None
+//------------------------------------------------------------------
+unsafe fn heading_tag_level(a: &Api, tp: TextPage, index: i32) -> Option<u8> {
+    let obj = (a.text_get_object)(tp, index);
+    if obj.is_null() {
+        return None;
+    }
+    let count = (a.obj_count_marks)(obj);
+    for k in 0..count.max(0) {
+        let mark = (a.obj_get_mark)(obj, k as c_ulong);
+        if mark.is_null() {
+            continue;
+        }
+        // 이름 읽기 — 먼저 길이를 묻고, 그 길이로 읽는다(UTF-16LE, 끝 NUL 포함)
+        let mut need: c_ulong = 0;
+        if (a.mark_get_name)(mark, std::ptr::null_mut(), 0, &mut need) == 0 || need < 2 {
+            continue;
+        }
+        let mut buf = vec![0u16; (need as usize).div_ceil(2)];
+        let mut got: c_ulong = 0;
+        if (a.mark_get_name)(mark, buf.as_mut_ptr() as *mut c_void, (buf.len() * 2) as c_ulong, &mut got) == 0 {
+            continue;
+        }
+        let units = ((got as usize) / 2).saturating_sub(1).min(buf.len());
+        let name: String = char::decode_utf16(buf[..units].iter().copied()).filter_map(|r| r.ok()).collect();
+        // `H1` ~ `H6` 만 (`H` · `Heading` 같은 다른 이름은 역할 지도 없이 알 수 없어 안 씀)
+        let bytes = name.as_bytes();
+        if bytes.len() == 2 && bytes[0] == b'H' && (b'1'..=b'6').contains(&bytes[1]) {
+            return Some(bytes[1] - b'0');
+        }
+    }
+    None
 }
 
 // 글자의 글꼴 이름(부분집합 접두어 뗀 것) · 표시(flags, 모르면 -1)

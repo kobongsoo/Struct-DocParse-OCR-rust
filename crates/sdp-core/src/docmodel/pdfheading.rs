@@ -75,6 +75,7 @@ pub struct LineStyle {
     pub x1: f32,
     pub top: f32,
     pub bottom: f32,
+    pub tag_level: Option<u8>, // [bong][2026-12-02] 태그 PDF 제목 표시 단계(/H1~/H6, 없으면 None) — 수준 매기기에만 쓴다
 }
 
 //------------------------------------------------------------------
@@ -538,6 +539,7 @@ pub fn plan(lines: &[LineIn], outline: &[OutlineItem]) -> Plan {
     // 3) 첫째 판 — 캡션 꼴 · 책갈피 · 번호 제목 (번호 없는 덩어리는 둘째 판으로 미룬다)
     let use_outline = outline.len() >= MIN_OUTLINE;
     let outline_map = outline_lookup(outline);
+    let outline_plain = outline_plain_lookup(outline); // [bong][2026-12-02] 번호 뗀 책갈피 글(쪽별)
     let mut heads: Vec<(usize, Option<i64>, Option<i64>)> = vec![]; // (덩어리 번호, 사다리 순위, 책갈피 깊이)
     let mut unnumbered: Vec<usize> = vec![];                        // 둘째 판에서 볼 번호 없는 덩어리
     for (unit_no, unit) in units.iter().enumerate() {
@@ -552,6 +554,12 @@ pub fn plan(lines: &[LineIn], outline: &[OutlineItem]) -> Plan {
             let key = squash(&unit.text);
             if let Some(depth) = outline_map.get(&key) {
                 heads.push((unit_no, ladder_rank(&unit.text), Some(*depth)));
+                continue;
+            }
+            // [bong][2026-12-02] 번호가 그림으로 박힌 제목(NIST `1.1.` 이 작은 그림) — 책갈피 `1.1. Purpose` 의
+            //   번호를 떼고 그 책갈피가 가리키는 쪽에서만 맞춘다(흔한 낱말 `Scope` 가 다른 쪽 줄에 맞지 않게)
+            if let Some(depth) = outline_plain.get(&(first.page, key.clone())) {
+                heads.push((unit_no, None, Some(*depth)));
                 continue;
             }
         }
@@ -818,6 +826,30 @@ fn outline_lookup(outline: &[OutlineItem]) -> HashMap<String, i64> {
             continue;
         }
         map.entry(key).or_insert(item.depth);
+    }
+    map
+}
+
+//------------------------------------------------------------------
+// [bong][2026-12-02] 번호 뗀 책갈피 글 → 깊이 (쪽, 글) 열쇠
+//=> 번호가 글자층에 없고 그림으로 그려진 제목(NIST IR 8473 — `1.1.` 이 78×37 그림)은 책갈피 `1.1. Purpose` 와
+//   줄 `Purpose` 가 맞지 않아 제목이 통째로 빠졌다. 번호 앞머리가 있는 책갈피만, 번호를 떼고 그 쪽에서 맞춘다.
+// -in : outline = 책갈피
+// -out: (쪽, 공백 없앤 글) → 깊이
+//------------------------------------------------------------------
+static OUTLINE_NUMBER: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\d{1,2}(?:[.-]\d{1,2}){0,3}\.?\s+").unwrap());
+fn outline_plain_lookup(outline: &[OutlineItem]) -> HashMap<(i64, String), i64> {
+    let mut map: HashMap<(i64, String), i64> = HashMap::new();
+    for item in outline {
+        let number = match OUTLINE_NUMBER.find(&item.title) {
+            Some(m) => m,
+            None => continue, // 번호 없는 책갈피는 원래 대조로 충분
+        };
+        let plain = squash(&item.title[number.end()..]); // 번호 뗀 제목
+        if plain.is_empty() || item.page <= 0 {
+            continue;
+        }
+        map.entry((item.page, plain)).or_insert(item.depth);
     }
     map
 }
@@ -1313,7 +1345,55 @@ fn assign_levels(lines: &[LineIn], units: &[Unit], heads: &[(usize, Option<i64>,
         };
         levels.push(level.max(1));
     }
+
+    // 6) [bong][2026-12-02] 태그 PDF 제목 표시로 수준 바로잡기 — 책갈피가 없을 때만
+    apply_tag_levels(lines, units, heads, &mut levels);
     levels
+}
+
+//------------------------------------------------------------------
+// [bong][2026-12-02] 태그 PDF 제목 표시(/H1~/H6)로 수준 매기기
+//=> 번호가 그림이라(NIST IR 8473 `1.1.`) 같은 모양 제목의 단을 못 나누던 것(영문 정답지 nir_p16 · nir_p20).
+//   믿을 만할 때만 쓴다:
+//     - 책갈피 깊이로 정한 제목이 하나라도 있으면 안 씀(책갈피가 우선)
+//     - 잡힌 제목의 TAG_SHARE_MIN 이상이 표시를 갖고, 표시 단계가 두 가지 이상(모두 H1 같은 무성의한 태그는 안 믿음)
+//   표시 단계를 작은 것부터 1, 2, … 로 다시 번호 매긴다. 표시 없는 제목은 원래 수준 그대로.
+//   제목인지 아닌지에는 쓰지 않는다(태그가 틀린 문서가 있어 판정은 모양 · 번호로만).
+// -in : lines · units · heads = assign_levels 와 같음 / levels = 원래 수준(바뀜)
+//------------------------------------------------------------------
+const TAG_SHARE_MIN: f64 = 0.8; // 표시를 가진 제목 비율 하한
+fn apply_tag_levels(lines: &[LineIn], units: &[Unit], heads: &[(usize, Option<i64>, Option<i64>)], levels: &mut [i64]) {
+    // 1) 책갈피로 정한 제목이 있으면 그대로
+    let has_outline = heads.iter().any(|(_, _, depth)| depth.is_some());
+    if has_outline || heads.is_empty() {
+        return;
+    }
+    // 2) 제목마다 표시 단계
+    let mut tags: Vec<Option<u8>> = Vec::with_capacity(heads.len());
+    for (unit_no, _, _) in heads {
+        let first = &lines[units[*unit_no].lines[0]];
+        let tag = match &first.style {
+            Some(style) => style.tag_level,
+            None => None,
+        };
+        tags.push(tag);
+    }
+    // 3) 믿을 만한지 — 비율 · 단계 수
+    let tagged = tags.iter().filter(|t| t.is_some()).count();
+    let mut distinct: Vec<u8> = tags.iter().flatten().copied().collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let share_ok = tagged as f64 >= heads.len() as f64 * TAG_SHARE_MIN;
+    if !share_ok || distinct.len() < 2 {
+        return;
+    }
+    // 4) 표시 단계 → 1부터 다시 번호
+    for (k, tag) in tags.iter().enumerate() {
+        if let Some(t) = tag {
+            let rank = distinct.iter().position(|x| x == t).unwrap_or(0) as i64 + 1;
+            levels[k] = rank;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1325,7 +1405,7 @@ mod tests {
     fn line(page: i64, idx: usize, text: &str, height: f32, bold: bool, top: f32) -> LineIn {
         let n = text.chars().filter(|c| !c.is_whitespace()).count() as f32;
         let x1 = (50.0 + n * height * 0.9).min(545.0);
-        let style = LineStyle { height, bold: Some(bold), font: if bold { 2 } else { 1 }, x0: 50.0, x1, top, bottom: top - height };
+        let style = LineStyle { height, bold: Some(bold), font: if bold { 2 } else { 1 }, x0: 50.0, x1, top, bottom: top - height, tag_level: None };
         LineIn { page, idx, text: text.to_string(), style: Some(style), skip: false }
     }
 
@@ -1340,6 +1420,20 @@ mod tests {
     }
 
     // 번호 사다리 — 각 단의 순위
+    // [bong][2026-12-02] 번호가 그림인 제목 — 책갈피 번호를 떼고 그 쪽에서만 맞춘다
+    #[test]
+    fn outline_matches_without_drawn_number() {
+        let outline = vec![
+            OutlineItem { title: "1. Introduction".into(), depth: 0, page: 1 },
+            OutlineItem { title: "1.1. Purpose".into(), depth: 1, page: 1 },
+            OutlineItem { title: "1.2. Scope".into(), depth: 1, page: 2 },
+        ];
+        let map = outline_plain_lookup(&outline);
+        assert_eq!(map.get(&(1, "Purpose".to_string())), Some(&1));
+        assert_eq!(map.get(&(1, "Scope".to_string())), None); // 다른 쪽이면 안 맞춤
+        assert_eq!(map.get(&(2, "Scope".to_string())), Some(&1));
+    }
+
     // [bong][2026-12-02] 바로 아래 이메일에 이름 · 소속 낱말이 있으면 저자 줄, 제목 낱말이 없으면(연락처 제목) 아님
     #[test]
     fn author_line_by_email_below() {
@@ -1524,7 +1618,7 @@ mod tests {
     #[test]
     fn sparse_header_line_is_not_heading() {
         let mut lines = vec![LineIn { page: 1, idx: 0, text: "MOHAVE COLLEGE BIO181".into(),
-            style: Some(LineStyle { height: 10.0, bold: Some(true), font: 2, x0: 80.0, x1: 539.0, top: 760.0, bottom: 750.0 }), skip: false }];
+            style: Some(LineStyle { height: 10.0, bold: Some(true), font: 2, x0: 80.0, x1: 539.0, top: 760.0, bottom: 750.0, tag_level: None }), skip: false }];
         lines.extend(body_lines(1, 1, 8, 700.0));
         let plan = plan(&lines, &[]);
         assert!(plan.roles.get(&(1, 0)).is_none());
