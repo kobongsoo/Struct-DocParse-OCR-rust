@@ -13,7 +13,8 @@ use std::sync::{Arc, RwLock};
 // 6 = OCR 구조 분석(ocr.layout) 기본 켬 — 스캔 문서 블록이 바뀐다(2026-11-17)
 // 7 = 본문 밖 글(extra_text) 기본 켬 — PDF 글상자 · 서식 칸 · docx 메모 · SmartArt 블록이 더해진다(2026-11-18)
 // 8 (0.5.0) = docx 목록 스타일("List Bullet" · "List Number n")만 쓴 문단을 list_item 으로
-pub const BLOCKS_VERSION: i64 = 8;
+// 9 (0.5.1) = [bong][2026-12-02] PDF 글자층 줄 안 읽기 순서(글꼴 묶음 → x 순서) · 겹친 공백 정리 — PDF 블록 글이 바뀐다
+pub const BLOCKS_VERSION: i64 = 9;
 
 //------------------------------------------------------------------
 // 옵션 한 벌
