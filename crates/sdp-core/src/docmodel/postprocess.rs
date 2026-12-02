@@ -206,8 +206,10 @@ fn heading_fallback(doc: &mut Document) {
     // [bong][2026-12-02] PDF 제목 판정 v2 가 제목을 3개 이상 찾았으면 정규식 폴백은 돌지 않는다(설계서 3-7)
     // => 폴백이 일러두기 문장(`1. 본 보고서의 내용을 …`)을 번호절 제목으로 올리던 것을 막는다.
     //    옛 규칙(Size)은 예전처럼 inferred 위에 정규식 제목을 붙인다
+    // [bong][2026-12-02] 제목이 3개 미만이어도 돌지 않는다 — 1쪽 문서(영문 벤치)에서 폴백이 각주(`95 Ibid.`) · 쪽 머리말
+    //   (`314 Yarrow`) · 번호 목록(`1. When changing …`) · 연도 줄을 번호절 제목으로 올리던 것. 번호 제목은 v2 사다리가 잡는다
     let is_pdf_style = doc.format == "pdf" && crate::config::cfg().pdf_infer_headings == crate::config::HeadingMode::Style;
-    if is_pdf_style && inferred.len() >= MIN_PARSER_HEADINGS {
+    if is_pdf_style {
         return;
     }
     let mut base = 0;

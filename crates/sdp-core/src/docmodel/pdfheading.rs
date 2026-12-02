@@ -39,11 +39,14 @@ const MAX_MERGE_LINES: usize = 4;        // 덩어리 하나에 이을 최대 �
 const MIN_OUTLINE: usize = 3;            // 책갈피가 이 이상이면 책갈피 제목을 먼저 쓴다
 const MAX_DIGIT_SHARE: f64 = 0.5;        // 숫자가 이 비율 이상인 줄은 제목 아님(표 안 숫자 등)
 const SYMBOL_RANK: i64 = 10;             // 사다리에서 기호 소제목(◎ □ ■ ◆ ▶ ∎) 순위
+const ROW_NEAR_GAP: f64 = 1.5;           // 같은 높이의 짧은 줄이 이 배(줄 높이 대비) 안으로 가까우면 한 줄에 여럿
 const SAME_ROW_OVERLAP: f64 = 0.5;       // 다른 줄과 세로로 이 비율 이상 겹치면 '한 줄에 여럿'(상자 줄 · 표 행 · 범례) — 제목 아님
 const UNNUMBERED_MIN: f64 = 0.98;        // 번호 없는 제목은 번호 제목 중 가장 작은 높이의 이 배 이상이어야(아니면 그림 · 표 제목 → caption)
 const NUMBERED_SYSTEM: usize = 5;        // 번호 제목이 이만큼 있으면 '번호 체계 문서' — 번호 없는 줄은 번호 제목보다 커야 제목
 const HEIGHT_BIN: f64 = 1.04;            // 높이가 이 배 안이면 같은 크기로 묶는다(글자마다 0.1~0.3pt 흔들림)
-const MIN_BODY_RATIO: f64 = 0.95;        // 본문보다 이 배 이상 작으면(각주 · 출처) 제목 아님
+const MIN_BODY_RATIO: f64 = 0.9;         // 본문보다 이 배 이상 작으면(각주 · 출처) 제목 아님
+                                         // => [bong][2026-12-02] 0.95 → 0.9: 영문 대문자만 쓴 줄은 대문자 높이로 재여 솟은 소문자가 섞인
+                                         //    본문 줄보다 5% 안팎 작게 나와 굵은 대문자 제목(`IMPLEMENTATION`)이 빠졌다(dev 092 · 154). 각주는 0.8배 안팎
 const MAX_FIRST_WORD: usize = 8;         // 번호 없는 후보가 같은 첫 낱말로 이만큼 시작하면 칸 이름(정의표) — 제목 · 캡션 아님
 const MAX_PLAIN_LEVEL: i64 = 6;          // 번호 없는 제목을 높이로 나눌 때 최대 단(MD 6단)
 const SAME_HEIGHT: f64 = 0.05;           // 두 줄 높이 차가 큰 쪽의 이 비율 이하면 같은 크기(이웃 줄 비교용)
@@ -119,7 +122,10 @@ static LADDER: Lazy<Vec<(i64, Regex)>> = Lazy::new(|| {
     vec![
         (1, Regex::new(r"^(?:[IVX]+\.|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]\.?|제\s*\d+\s*[장편부]|Chapter\s+\d+)\s*\S").unwrap()),
         (2, Regex::new(r"^(?:\d{1,2}\.|0\d)\s+\S").unwrap()),               // 1. 개요 · 06 추정 (0 채운 장 번호)
-        (3, Regex::new(r"^\d{1,2}[.-]\d{1,2}\.?\s+\S").unwrap()),          // 1.1 배경 · 2-1 시장
+        // [bong][2026-12-02] 점 없는 장 번호 + 대문자 낱말(영문 논문 `5 Conclusion`) — 3자리(쪽 번호 머리말 `314 Yarrow`)는 아님
+        (2, Regex::new(r"^[1-9]\d?\s+[A-Z][A-Za-z]").unwrap()),
+        // [bong][2026-12-02] 여러 단 번호 `4.3.2` · `3.2.6.` 까지(전에는 두 단만)
+        (3, Regex::new(r"^\d{1,2}(?:[.-]\d{1,2}){1,3}\.?\s+\S").unwrap()),          // 1.1 배경 · 2-1 시장 · 4.3.2 정렬
         (4, Regex::new(r"^[가-하]\.\s*\S").unwrap()),                      // 가. 시장 분석
         (5, Regex::new(r"^\d{1,2}\)\s*\S").unwrap()),                       // 1) 정의
         (6, Regex::new(r"^[가-하]\)\s*\S").unwrap()),                       // 가) …
@@ -138,7 +144,8 @@ static SENTENCE_END: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:다|함|음|됨|
 // [bong][2026-12-02] 한국어 서술 끝(`다.` · `합니다.` · `함` · `임`) — 제목은 이렇게 끝나지 않는다(점수가 높아도 제외)
 static VERB_END: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:다|함|음|됨|임|니다)\.?\s*$").unwrap());
 // [bong][2026-12-02] 끝에 쪽 번호가 붙은 줄(`01. 조사 배경 및 목적 3`) — 한 쪽에 여럿이면 점선 없는 목차
-static PAGE_REF_END: Lazy<Regex> = Lazy::new(|| Regex::new(r"\S\s+\d{1,4}\s*$").unwrap());
+// [bong][2026-12-02] 로마 숫자 쪽 번호(`Acknowledgments vii`)도 — 목차 앞부분(dev 171)
+static PAGE_REF_END: Lazy<Regex> = Lazy::new(|| Regex::new(r"\S\s+(?:\d{1,4}|[ivxlc]{1,6})\s*$").unwrap());
 const TOC_PAGE_MIN: usize = 3; // 한 쪽에 쪽 번호로 끝나는 줄이 이만큼 있으면 목차 쪽
 
 // 캡션 꼴 (설계서 3-3) — 그림 · 표 제목, 단위 · 출처 줄
@@ -440,7 +447,7 @@ pub fn plan(lines: &[LineIn], outline: &[OutlineItem]) -> Plan {
             continue;
         }
         // 3-3) 한 줄에 다른 글이 나란히 있으면(상자 줄 · 표 행 · 범례) 제목 · 캡션이 아니다
-        if shares_row(lines, unit) {
+        if shares_row(lines, unit, &styles) {
             debug_line(first, &unit.text, -100);
             continue;
         }
@@ -615,7 +622,10 @@ fn is_distinct(style: &LineStyle, styles: &DocStyles) -> bool {
 //=> pdfium 은 가로로 멀리 떨어진 글(상자 여러 개 · 표 칸 · 범례)을 같은 높이라도 다른 줄로 낸다.
 //   제목은 그 높이에 혼자 있다.
 //------------------------------------------------------------------
-fn shares_row(lines: &[LineIn], unit: &Unit) -> bool {
+// [bong][2026-12-02] 같은 높이의 다른 줄이 '같은 모양'이거나 '짧고 바로 옆'일 때만 막는다
+//   => 2단 논문에서 왼쪽 단 제목(`5 Conclusion`)이 오른쪽 단 본문 줄과 높이가 겹쳐 제목에서 빠지던 것(영문 벤치 dev 187 · 190 · 191).
+//      상자 제목 줄(① ② …) · 범례 · 표 행은 같은 모양이거나 짧고 가까워 그대로 막힌다
+fn shares_row(lines: &[LineIn], unit: &Unit, styles: &DocStyles) -> bool {
     let first_pos = unit.lines[0];
     let first = &lines[first_pos];
     let me = match &first.style {
@@ -647,7 +657,13 @@ fn shares_row(lines: &[LineIn], unit: &Unit) -> bool {
         let overlap = me.top.min(other_style.top) - me.bottom.max(other_style.bottom);
         let smaller = (me.top - me.bottom).min(other_style.top - other_style.bottom).max(0.1);
         if overlap as f64 >= smaller as f64 * SAME_ROW_OVERLAP {
-            return true;
+            // 가로 틈 — 두 줄 사이 빈 거리(겹치면 0)
+            let gap = (other_style.x0 - me.x1).max(me.x0 - other_style.x1).max(0.0) as f64;
+            let same_look = styles.same(me, other_style);
+            let short_near = ink_len(&other.text) <= SHORT_CHARS && gap <= me.height as f64 * ROW_NEAR_GAP;
+            if same_look || short_near {
+                return true;
+            }
         }
     }
     false
@@ -926,7 +942,10 @@ fn score_unit(lines: &[LineIn], units: &[Unit], unit_no: usize, styles: &DocStyl
     if n <= SHORT_CHARS {
         score += 1;
     }
-    if SENTENCE_END.is_match(text) {
+    // 문장 끝 감점 — [bong][2026-12-02] 본문보다 확연히 큰 글(STYLE_HUGE↑)은 끝 마침표만으로 깎지 않는다
+    //   => 큰 그림 제목형 제목(`Humanity's Home Base.`, dev 173). 서술 끝(다 · 합니다)은 위에서 이미 뺐다
+    let is_huge_line = first.style.as_ref().map(|st| st.height as f64 >= styles.body_height * STYLE_HUGE).unwrap_or(false);
+    if SENTENCE_END.is_match(text) && !is_huge_line {
         score -= 3;
     }
     if unit.lines.len() >= 3 {
@@ -1162,6 +1181,9 @@ mod tests {
         assert_eq!(ladder_rank("1. 개요"), Some(2));
         assert_eq!(ladder_rank("06 추정 및 표본오차"), Some(2));
         assert_eq!(ladder_rank("2-1 시장 규모"), Some(3));
+        assert_eq!(ladder_rank("4.3.2 Alignment Tuning"), Some(3));
+        assert_eq!(ladder_rank("5 Conclusion"), Some(2));
+        assert_eq!(ladder_rank("314 Yarrow"), None);
         assert_eq!(ladder_rank("가. 시장 분석"), Some(4));
         assert_eq!(ladder_rank("1) 정의"), Some(5));
         assert_eq!(ladder_rank("(2) 생태계 기술동향"), Some(7));
