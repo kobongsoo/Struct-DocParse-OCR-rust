@@ -587,43 +587,50 @@ const HLINE_ROWS_MIN: usize = 2;
 unsafe fn page_tables(a: &Api, page: Page, chars: Option<Vec<crate::docmodel::pdftable::CharPos>>, want_boxes: bool)
                       -> (Vec<crate::docmodel::pdftable::Table>, Vec<crate::docmodel::pdftable::TextBox>) {
     use crate::docmodel::pdftable as T;
-    let (mut h, mut v) = (vec![], vec![]);
-    let mut n = 0usize;
-    let mut dots: Vec<(f64, f64, f64)> = vec![]; // [bong][2026-12-02] 점선 조각
-    match walk_paths(a, page, false, 0, &mut h, &mut v, &mut dots, &mut n) {
-        Ok(true) => {}
-        _ => return (vec![], vec![]), // 실패했거나 경로가 너무 많다(그림 쪽)
-    }
-    // [bong][2026-12-02] 점선 잇기(설계서 6D-1) — 이은 뒤의 선 수로 그림 쪽을 거른다(6D-2)
-    let (dot_h, dot_v) = T::join_dots(&dots);
-    h.extend(dot_h);
-    v.extend(dot_v);
-    if h.len() + v.len() > T::MAX_PATHS {
-        return (vec![], vec![]);
-    }
-    // [bong][2026-12-02] 가로선 표는 세로선이 1개뿐이어도 될 수 있어 세로선 조건은 1개로 낮춘다
-    if h.len() < HLINE_ROWS_MIN || v.is_empty() {
-        return (vec![], vec![]);
-    }
-    let comps = T::components(&h, &v);
+    // 글자 위치를 맞추지 못한 쪽은 표를 찾지 않는다
     let chars = match chars {
         Some(c) => c,
         None => return (vec![], vec![]),
     };
-    let mut tables = T::tables_from(&comps, &chars);
-    // [bong][2026-12-02] 바깥 세로선 없는 가로선 표(설계서 6D-3) — 표로 받은 범위 밖의 가로선 무리에서
-    let hline = T::hline_tables(&h, &v, &chars, &tables);
-    if !hline.is_empty() {
-        tables.extend(hline);
-        tables.sort_by(|a, b| b.bbox.3.partial_cmp(&a.bbox.3).unwrap_or(std::cmp::Ordering::Equal)); // 위 → 아래
+    let (mut h, mut v) = (vec![], vec![]);
+    let mut n = 0usize;
+    let mut dots: Vec<(f64, f64, f64)> = vec![]; // [bong][2026-12-02] 점선 조각
+    // [bong][2026-12-02] 선이 있는 쪽만 선 기반 표 · 상자를 찾는다 — 선 없는 표(아래)는 선이 없어도 본다
+    let lines_ok = matches!(walk_paths(a, page, false, 0, &mut h, &mut v, &mut dots, &mut n), Ok(true)); // 실패 · 경로 너무 많음(그림 쪽)이면 선은 안 본다
+    let mut tables: Vec<T::Table> = vec![];
+    let mut boxes: Vec<T::TextBox> = vec![];
+    if lines_ok {
+        // [bong][2026-12-02] 점선 잇기(설계서 6D-1) — 이은 뒤의 선 수로 그림 쪽을 거른다(6D-2)
+        let (dot_h, dot_v) = T::join_dots(&dots);
+        h.extend(dot_h);
+        v.extend(dot_v);
+        // [bong][2026-12-02] 가로선 표는 세로선이 1개뿐이어도 될 수 있어 세로선 조건은 1개로 낮춘다
+        let enough = h.len() + v.len() <= T::MAX_PATHS && h.len() >= HLINE_ROWS_MIN && !v.is_empty();
+        if enough {
+            let comps = T::components(&h, &v);
+            tables = T::tables_from(&comps, &chars);
+            // [bong][2026-12-02] 바깥 세로선 없는 가로선 표(설계서 6D-3) — 표로 받은 범위 밖의 가로선 무리에서
+            let hline = T::hline_tables(&h, &v, &chars, &tables);
+            tables.extend(hline);
+            // 상자 — 쪽 크기(회전 전 좌표, 글자 · 경로 좌표와 같은 공간)로 쪽 테두리를 거른다
+            if want_boxes {
+                let (page_w, page_h) = ((a.page_width)(page) as f64, (a.page_height)(page) as f64);
+                boxes = T::boxes_from(&comps, &chars, &tables, page_w, page_h);
+            }
+        }
     }
-    // 상자 — 쪽 크기(회전 전 좌표, 글자 · 경로 좌표와 같은 공간)로 쪽 테두리를 거른다
-    let boxes = if want_boxes {
-        let (page_w, page_h) = ((a.page_width)(page) as f64, (a.page_height)(page) as f64);
-        T::boxes_from(&comps, &chars, &tables, page_w, page_h)
-    } else {
-        vec![]
-    };
+    // [bong][2026-12-02] 선 없는 표 — 표 · 상자에 이미 들어간 글자는 빼고 글 배치로 찾는다(pdf.borderless_tables)
+    if crate::config::cfg().pdf_borderless_tables {
+        let mut taken: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        for t in &tables {
+            taken.extend(t.used.iter().copied());
+        }
+        for b in &boxes {
+            taken.extend(b.used.iter().copied());
+        }
+        tables.extend(T::text_tables(&chars, &taken));
+    }
+    tables.sort_by(|a, b| b.bbox.3.partial_cmp(&a.bbox.3).unwrap_or(std::cmp::Ordering::Equal)); // 위 → 아래
     (tables, boxes)
 }
 
@@ -633,7 +640,6 @@ unsafe fn page_tables(a: &Api, page: Page, chars: Option<Vec<crate::docmodel::pd
 //   얇고 긴 것은 선, 사각형은 네 변을 선으로 넣는다(셀 테두리를 사각형으로 그리는 문서가 있다).
 // -out: Ok(true) = 다 읽음 / Ok(false) = 경로가 MAX_PATHS 를 넘음 / Err = pdfium 실패
 //------------------------------------------------------------------
-#[allow(clippy::too_many_arguments)]
 // [bong][2026-12-02] dots = MIN_SEG 보다 작은 점 조각(가운데 x, y, 긴 변) — 점선 잇기용. 원본 경로 상한은 RAW_MAX_PATHS
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_paths(a: &Api, parent: *mut c_void, is_form: bool, level: usize,
@@ -937,7 +943,12 @@ unsafe fn fix_reading_order(a: &Api, tp: TextPage, n: i32, raw_text: &str, raw_s
         // 표 검출은 줄바꿈을 뺀 글자만 본다(예전 page_chars 와 같음)
         let is_break = out_char.ch == '\r' || out_char.ch == '\n';
         if !is_break {
-            chars.push(CharPos { ch: out_char.ch, cx: out_char.cx, y: out_char.y, pos: new_pos });
+            // [bong][2026-12-02] 글자 상자 좌우(선 없는 표용) — 옛 글자면 그 상자, 다시 만든 공백이면 가운데 한 점
+            let (x0, x1) = match out_char.src.and_then(|old_pos| glyphs[old_pos]) {
+                Some(g) => (g.l, g.r),
+                None => (out_char.cx, out_char.cx),
+            };
+            chars.push(CharPos { ch: out_char.ch, cx: out_char.cx, y: out_char.y, pos: new_pos, x0, x1 });
         }
     }
     // 4) [bong][2026-12-02] 줄 모양 — 제목 판정 v2 를 켰을 때만(줄마다 글자 3개만 글꼴을 묻는다)

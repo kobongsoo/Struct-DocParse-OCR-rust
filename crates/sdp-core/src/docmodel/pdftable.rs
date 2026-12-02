@@ -35,7 +35,11 @@ const MIN_TABLE_CHARS: usize = 10; // 표 전체 글자가 이보다 적으면 �
 const MAX_ONE_CELL: f64 = 0.7; // 한 셀 글자가 전체의 이 비율을 넘으면 글 상자
 const MAX_MEDIAN_CELL: usize = 200; // 셀 글자 수 중앙값이 이보다 길면 2단 편집 상자
 const MAX_BREAK_SHARE: f64 = 0.3; // 셀 안 줄바꿈이 글자 수의 이 비율을 넘으면 세로 글씨
-const MAX_EXPAND: f64 = 2.5; // 병합 셀을 펼친 글이 원래 글의 이 배를 넘으면 레이아웃 격자
+const MAX_EXPAND: f64 = 2.5;
+const MIN_CELL_GAP: f64 = 7.0; // [bong][2026-12-02] 이보다 가까운 이웃 경계는(사이에 글자 없으면) 한 경계 — 칸 배경 채움이 테두리에서 안쪽으로 들어가 생긴 가짜 경계
+const HEADER_MAX_CHARS: usize = 40; // [bong][2026-12-02] 짧은 머리 행으로 볼 칸 글 길이 상한
+const FORM_MIN_ROWS: usize = 3; // [bong][2026-12-02] 기입식 격자 표(빈 칸 많음)로 받으려면 행이 이만큼 이상
+const FORM_FIRST_COL: f64 = 0.8; // …그리고 첫 열이 이 비율 이상 차 있어야 // 병합 셀을 펼친 글이 원래 글의 이 배를 넘으면 레이아웃 격자
 
 static LEADER: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:\.{3,}|·{3,}|…{2,}|-{4,})\s*\d{0,4}").unwrap());
 
@@ -48,12 +52,15 @@ pub type Seg = (f64, f64, f64);
 // -필드: cx  = 글자 상자 가로 중심
 // -필드: y   = 기준선(쉼표처럼 낮은 글자도 같은 줄로)
 // -필드: pos = 쪽 글(get_text_range) 안의 글자 위치
+// -필드: x0, x1 = [bong][2026-12-02] 글자 상자 왼쪽 · 오른쪽
 //------------------------------------------------------------------
 pub struct CharPos {
     pub ch: char,
     pub cx: f64,
     pub y: f64,
     pub pos: usize,
+    pub x0: f64, // [bong][2026-12-02] 글자 상자 왼쪽 · 오른쪽 — 선 없는 표의 낱말 덩어리 · 칸 사이 틈 재기용(다시 만든 공백은 cx)
+    pub x1: f64,
 }
 
 //------------------------------------------------------------------
@@ -61,11 +68,13 @@ pub struct CharPos {
 // -필드: rows = 행 × 칸 글자(병합 셀은 펼쳐 같은 글자로 채움)
 // -필드: bbox = (x0, y0, x1, y1)
 // -필드: used = 셀에 들어간 글자 위치(쪽 글 기준) — 본문 줄에서 뺄 글자
+// -필드: regular = [bong][2026-12-02] 병합 셀이 하나도 없는 격자인지
 //------------------------------------------------------------------
 pub struct Table {
     pub rows: Vec<Vec<String>>,
     pub bbox: (f64, f64, f64, f64),
     pub used: BTreeSet<usize>,
+    pub regular: bool, // [bong][2026-12-02] 병합 셀 없이 모든 칸 경계가 선으로 그어진 격자 — 빈 칸 많은 기입식 표 판정용
 }
 
 //------------------------------------------------------------------
@@ -147,6 +156,43 @@ fn has_line(segs: &[Seg], at: f64, a: f64, b: f64) -> bool {
     segs.iter().any(|&(s, s0, s1)| (s - at).abs() <= TOL && s0 - TOL <= m && m <= s1 + TOL)
 }
 
+//------------------------------------------------------------------
+// [bong][2026-12-02] 가까운 경계 묶기
+//=> 칸 배경 사각형이 테두리보다 5~6pt 안쪽에 그려지면 그 변이 가짜 경계가 되어 칸이 쪼개지고, 병합 셀로
+//   잘못 묶여 같은 글이 되풀이되다 MAX_EXPAND 로 표가 버려졌다(영문 벤치 088). 이웃 경계가 MIN_CELL_GAP
+//   보다 가깝고 그 사이에 글자가 없으면 한 경계로 묶는다. 경계선 찾기는 묶인 좌표 어느 것이든 본다.
+//
+// -in: vals = cluster 결과(오름차순) / glyphs = 글자 좌표(같은 축)
+// -out: [(대표 좌표, 묶인 좌표들)] 오름차순
+//------------------------------------------------------------------
+fn merge_close(vals: &[f64], glyphs: &[f64]) -> Vec<(f64, Vec<f64>)> {
+    let mut out: Vec<(f64, Vec<f64>)> = vec![];
+    for &x in vals {
+        let joins = match out.last() {
+            Some((_, members)) => {
+                let prev = *members.last().unwrap();
+                let close = x - prev < MIN_CELL_GAP;
+                let empty_between = !glyphs.iter().any(|g| *g > prev + TOL && *g < x - TOL);
+                close && empty_between
+            }
+            None => false,
+        };
+        if joins {
+            let (rep, members) = out.last_mut().unwrap();
+            members.push(x);
+            *rep = members.iter().sum::<f64>() / members.len() as f64;
+        } else {
+            out.push((x, vec![x]));
+        }
+    }
+    out
+}
+
+// 묶인 좌표 중 하나라도 경계선이 있으면 경계
+fn has_line_any(segs: &[Seg], ats: &[f64], a: f64, b: f64) -> bool {
+    ats.iter().any(|at| has_line(segs, *at, a, b))
+}
+
 // 병합 셀 대표 찾기(경로 압축 없이 — 묶음만 같으면 결과가 같다)
 fn root(par: &[usize], mut a: usize) -> usize {
     while par[a] != a {
@@ -167,9 +213,16 @@ fn root(par: &[usize], mut a: usize) -> usize {
 // -out: Some(Table) / 표로 볼 수 없으면 None
 //------------------------------------------------------------------
 fn build(h: &[Seg], v: &[Seg], chars: &[CharPos]) -> Option<Table> {
-    let mut ys = cluster(&h.iter().map(|s| s.0).collect::<Vec<_>>());
-    ys.reverse(); // 위 → 아래
-    let xs = cluster(&v.iter().map(|s| s.0).collect::<Vec<_>>()); // 왼쪽 → 오른쪽
+    // [bong][2026-12-02] 가까운 경계 묶기 — 경계마다 같은 경계로 볼 좌표들(xg · yg)을 함께 든다
+    let raw_ys = cluster(&h.iter().map(|s| s.0).collect::<Vec<_>>());
+    let raw_xs = cluster(&v.iter().map(|s| s.0).collect::<Vec<_>>());
+    let char_ys: Vec<f64> = chars.iter().map(|c| c.y).collect();
+    let char_xs: Vec<f64> = chars.iter().map(|c| c.cx).collect();
+    let mut yg = merge_close(&raw_ys, &char_ys);
+    yg.reverse(); // 위 → 아래
+    let xg = merge_close(&raw_xs, &char_xs); // 왼쪽 → 오른쪽
+    let ys: Vec<f64> = yg.iter().map(|g| g.0).collect();
+    let xs: Vec<f64> = xg.iter().map(|g| g.0).collect();
     if ys.len() < 2 || xs.len() < 3 {
         return None;
     }
@@ -179,11 +232,11 @@ fn build(h: &[Seg], v: &[Seg], chars: &[CharPos]) -> Option<Table> {
     for r in 0..nr {
         for c in 0..nc {
             // 오른쪽 경계선이 없으면 옆 칸과, 아래 경계선이 없으면 아래 칸과 같은 셀
-            if c + 1 < nc && !has_line(v, xs[c + 1], ys[r + 1], ys[r]) {
+            if c + 1 < nc && !has_line_any(v, &xg[c + 1].1, ys[r + 1], ys[r]) {
                 let a = root(&par, id(r, c + 1));
                 par[a] = root(&par, id(r, c));
             }
-            if r + 1 < nr && !has_line(h, ys[r + 1], xs[c], xs[c + 1]) {
+            if r + 1 < nr && !has_line_any(h, &yg[r + 1].1, xs[c], xs[c + 1]) {
                 let a = root(&par, id(r + 1, c));
                 par[a] = root(&par, id(r, c));
             }
@@ -277,7 +330,9 @@ fn build(h: &[Seg], v: &[Seg], chars: &[CharPos]) -> Option<Table> {
     if unique > 0 && expanded as f64 > unique as f64 * MAX_EXPAND {
         return None;
     }
-    Some(Table { rows: out_rows, bbox: (xs[0], ys[nr], xs[nc], ys[0]), used })
+    // 병합 셀이 하나도 없는 격자인지(칸마다 대표가 자기 자신)
+    let regular = (0..nr * nc).all(|k| root(&par, k) == k);
+    Some(Table { rows: out_rows, bbox: (xs[0], ys[nr], xs[nc], ys[0]), used, regular })
 }
 
 //------------------------------------------------------------------
@@ -290,7 +345,14 @@ fn build(h: &[Seg], v: &[Seg], chars: &[CharPos]) -> Option<Table> {
 //    6) 점선 리더(……… 12)가 2칸 이상 → 목차 상자
 // -out: true 면 표로 쓴다
 //------------------------------------------------------------------
-fn looks_like_table(rows: &[Vec<String>]) -> bool {
+// [bong][2026-12-02] 표 전체를 받아 regular(병합 없는 격자) · 꽉 찬 행도 본다
+fn looks_like_table(table: &Table) -> bool {
+    let rows = &table.rows;
+    // 기입식 격자 표 — 병합 없는 격자, 행 FORM_MIN_ROWS 이상, 머리 행에 서로 다른 글 2칸 이상, 첫 열이 대부분 참
+    //   => 빈 칸이 많아 아래 '진짜 행 · 빈 칸' 조건에 걸리던 표(영문 벤치 119 `# chromosomes … | | |`)
+    if table.regular && rows.len() >= FORM_MIN_ROWS && is_form_grid(rows) {
+        return true;
+    }
     let real = rows.iter()
         .filter(|row| row.iter().filter(|c| !c.is_empty()).collect::<HashSet<_>>().len() >= 2)
         .count();
@@ -315,16 +377,32 @@ fn looks_like_table(rows: &[Vec<String>]) -> bool {
     }
     let mut lens: Vec<usize> = distinct.values().copied().collect();
     lens.sort_unstable();
-    if lens[lens.len() / 2] > MAX_MEDIAN_CELL {
+    // 칸 글 중앙값이 길면 2단 편집 상자 — [bong][2026-12-02] 단 첫 행이 짧은 머리 행(2칸↑, 칸마다 HEADER_MAX_CHARS 이하)이면 표
+    //   => 머리 행 + 긴 목록 칸 2×2 표(`Reagents | Supplies and Equipment`)가 버려지던 것(영문 벤치 dev 121)
+    let header_cells: Vec<&String> = rows[0].iter().filter(|c| !c.is_empty()).collect();
+    let short_header = header_cells.len() >= 2 && header_cells.iter().all(|c| c.chars().count() <= HEADER_MAX_CHARS);
+    if lens[lens.len() / 2] > MAX_MEDIAN_CELL && !short_header {
         return false;
     }
-    if *lens.last().unwrap() as f64 > total as f64 * MAX_ONE_CELL {
+    // 한 셀이 글 대부분이면 글 상자 — [bong][2026-12-02] 단 모든 행에 서로 다른 글이 2칸 이상이면(꽉 찬 표) 표로 본다
+    //   => 2×2 표(`Reagents | Supplies and Equipment` + 긴 목록 칸)가 글 상자로 버려지던 것(영문 벤치 121)
+    let all_full = rows.iter().all(|row| row.iter().filter(|c| !c.is_empty()).collect::<HashSet<_>>().len() >= 2);
+    if *lens.last().unwrap() as f64 > total as f64 * MAX_ONE_CELL && !all_full {
         return false;
     }
     if distinct.keys().filter(|c| LEADER.is_match(c)).count() >= 2 {
         return false;
     }
     true
+}
+
+// [bong][2026-12-02] 기입식 격자 표인지 — 머리 행에 서로 다른 글 2칸 이상 · 첫 열이 FORM_FIRST_COL 이상 참 · 글자 충분 · 목차 아님
+fn is_form_grid(rows: &[Vec<String>]) -> bool {
+    let header_cells = rows[0].iter().filter(|c| !c.is_empty()).collect::<HashSet<_>>().len();
+    let first_filled = rows.iter().filter(|r| r.first().map(|c| !c.is_empty()).unwrap_or(false)).count();
+    let total: usize = rows.iter().flatten().map(|c| c.chars().count()).sum();
+    let has_leader = rows.iter().flatten().any(|c| LEADER.is_match(c));
+    header_cells >= 2 && first_filled as f64 >= rows.len() as f64 * FORM_FIRST_COL && total >= MIN_TABLE_CHARS && !has_leader
 }
 
 //------------------------------------------------------------------
@@ -336,7 +414,7 @@ fn looks_like_table(rows: &[Vec<String>]) -> bool {
 pub fn tables_from(comps: &[(Vec<Seg>, Vec<Seg>)], chars: &[CharPos]) -> Vec<Table> {
     let mut out: Vec<Table> = comps.iter()
         .filter_map(|(h, v)| build(h, v, chars))
-        .filter(|t| looks_like_table(&t.rows))
+        .filter(looks_like_table)
         .collect();
     // 읽기 순서 — 위부터(같으면 찾은 순서 유지: 안정 정렬)
     out.sort_by(|a, b| b.bbox.3.partial_cmp(&a.bbox.3).unwrap_or(std::cmp::Ordering::Equal));
@@ -513,7 +591,386 @@ fn hline_run_table(run: &[Seg], v: &[Seg], chars: &[CharPos]) -> Option<Table> {
     v_all.push((x1, y0, y1));
     let h_all: Vec<Seg> = ys.iter().map(|&y| (y, x0, x1)).collect();
     let table = build(&h_all, &v_all, chars)?;
-    if looks_like_table(&table.rows) { Some(table) } else { None }
+    if looks_like_table(&table) { Some(table) } else { None }
+}
+
+//==============================================================
+// [bong][2026-12-02] 선 없는 표 — 글 배치(세로 빈 띠)로 칸을 나누는 표
+//=> 선을 하나도 긋지 않은 표(영문 문서의 수치 표 · 비교표)는 선 묶음이 없어 찾지 못하고 칸 글이 줄글로 풀렸다.
+//    1) 줄(기준선)마다 글자를 x 순으로 놓고, 틈이 글자 폭 중앙값의 SEG_GAP_RATIO 배를 넘으면 덩어리를 끊는다
+//    2) 덩어리가 2개 이상인 줄이 TEXT_MIN_ROWS 줄 이상 이어지면 표 후보(사이에 덩어리 1개 줄은 하나까지 허용)
+//    3) 후보 줄들이 거의 모두 비워 둔 세로 띠(x 구간)를 칸 경계로 — 칸을 걸친 머리 칸이 경계를 지우지 않게 '대부분'
+//    4) 기준선 간격이 보통보다 훨씬 좁은 줄은 같은 행(여러 줄로 꺾인 머리 칸)
+//    5) 줄글 막기 — 칸 글이 짧고(중앙값 ≤ TEXT_MAX_MEDIAN), 3칸 이상이거나 숫자 칸이 TEXT_MIN_NUMERIC 이상,
+//       두 칸 이상 찬 행이 TEXT_MIN_FULL_ROWS 이상. 그 위에 looks_like_table
+//==============================================================
+const ROW_TOL: f64 = 2.0;               // 기준선이 이 안이면 같은 줄
+const SEG_GAP_RATIO: f64 = 1.6;         // 글자 사이 틈이 글자 폭 중앙값의 이 배를 넘으면 다른 덩어리(칸)
+const SEG_GAP_MIN: f64 = 6.0;           // 덩어리를 끊는 틈의 최소(pt)
+const TEXT_MIN_ROWS: usize = 3;         // 덩어리 2개↑ 줄이 이만큼 이어져야 표 후보
+const TEXT_MAX_ROW_GAP: f64 = 3.0;      // 이웃 줄 간격이 후보 안 간격 중앙값의 이 배를 넘으면 끊는다
+const GUTTER_SHARE: f64 = 0.15;         // 후보 줄 중 이 비율 이하만 글이 있는 x 는 빈 띠(칸 경계)
+const ROW_MERGE_RATIO: f64 = 0.6;       // 기준선 간격이 중앙값의 이 배보다 좁으면 같은 행(꺾인 칸)
+const TEXT_MAX_MEDIAN: usize = 30;      // 칸 글 길이 중앙값 상한 — 길면 줄글(2단 편집)
+const TEXT_MIN_NUMERIC: f64 = 0.3;      // 2칸 표는 숫자 칸이 이 비율 이상이어야
+const TEXT_MIN_FULL_ROWS: f64 = 0.6;    // 두 칸 이상 찬 행 비율 하한
+const TEXT_MAX_EMPTY: f64 = 0.4;        // 빈 칸 비율 상한 — 넘으면 차트 축 글자 · 흩어진 그림 글
+const TEXT_PATTERN_SHARE: f64 = 0.8;
+const PROSE_WORDS: usize = 5;           // 낱말이 이만큼 이상인 칸은 문장 칸
+const PROSE_SHARE: f64 = 0.4;           // 문장 칸이 이 비율을 넘으면 여러 단 줄글(약관 3단 등)    // 한 칸이 이 비율 이상 쪽 번호(목차) · 목록 번호면 표 아님
+
+// 목차 쪽 번호 칸(숫자 · 로마 숫자 4자 이하) / 목록 번호 칸(`2.` `(3)` `a)` `•`)
+static PAGE_REF: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(?:\d{1,4}|[ivxlcIVXLC]{1,6})$").unwrap());
+static ENUMERATOR: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(?:\(?\d{1,3}\s*[.)]?|\(?[a-zA-Z가-하]\s*[.)]|[•·▪\-–])$").unwrap());
+
+// 사설 영역 글자(수식 · 기호 글꼴) — 선 없는 표에서는 보지 않는다
+fn is_private_use(ch: char) -> bool {
+    ('\u{e000}'..='\u{f8ff}').contains(&ch) || ('\u{f0000}'..='\u{10fffd}').contains(&ch)
+}
+
+// 줄 하나의 덩어리 — (왼쪽, 오른쪽, 글자들)
+struct Segment {
+    x0: f64,
+    x1: f64,
+    chars: Vec<usize>, // CharPos 목록 안 번호
+}
+
+// 기준선 줄 하나
+struct TextRow {
+    y: f64,
+    caption: bool, // [bong][2026-12-02] 그림 · 표 제목 꼴 줄 — 표 후보를 여기서 끊는다
+    segments: Vec<Segment>,
+    all: Vec<usize>, // 이 줄의 모든 글자(공백 포함) — 표 글자로 뺄 때
+}
+
+//------------------------------------------------------------------
+// 선 없는 표 찾기 (진입점)
+// -in: chars = 쪽 글자 / taken = 이미 표 · 상자에 들어간 글자 위치(보지 않는다)
+// -out: 찾은 표 목록
+//------------------------------------------------------------------
+pub fn text_tables(chars: &[CharPos], taken: &BTreeSet<usize>) -> Vec<Table> {
+    let rows = text_rows(chars, taken);
+    let mut out: Vec<Table> = vec![];
+    let mut k: usize = 0;
+    while k < rows.len() {
+        // 1) 덩어리 2개↑ 줄에서 시작하는 후보 줄 묶음
+        if !is_multi(&rows[k]) {
+            k += 1;
+            continue;
+        }
+        let end = run_end(&rows, k);
+        let multi = (k..end).filter(|&i| is_multi(&rows[i])).count();
+        if multi >= TEXT_MIN_ROWS {
+            if let Some(t) = run_table(chars, &rows[k..end]) {
+                out.push(t);
+            }
+        }
+        k = end.max(k + 1);
+    }
+    out
+}
+
+// 줄 만들기 — 기준선으로 묶고(위 → 아래), 줄마다 x 순 덩어리로 끊는다
+fn text_rows(chars: &[CharPos], taken: &BTreeSet<usize>) -> Vec<TextRow> {
+    // 1) 쓸 글자(이미 쓴 글자 · 못 읽은 글자 제외)를 기준선 큰 순으로
+    let mut order: Vec<usize> = (0..chars.len())
+        .filter(|&i| !taken.contains(&chars[i].pos) && chars[i].ch != '\u{fffe}' && chars[i].ch != '\u{ffff}' && !is_private_use(chars[i].ch))
+        .collect();
+    order.sort_by(|&a, &b| chars[b].y.partial_cmp(&chars[a].y).unwrap_or(std::cmp::Ordering::Equal));
+    // 2) 기준선이 ROW_TOL 안인 글자끼리 한 줄
+    let mut groups: Vec<Vec<usize>> = vec![];
+    for i in order {
+        let joins = match groups.last() {
+            Some(g) => (chars[g[0]].y - chars[i].y).abs() <= ROW_TOL,
+            None => false,
+        };
+        if joins {
+            groups.last_mut().unwrap().push(i);
+        } else {
+            groups.push(vec![i]);
+        }
+    }
+    // 3) 줄마다 덩어리로 끊기
+    let mut rows: Vec<TextRow> = vec![];
+    for mut g in groups {
+        g.sort_by(|&a, &b| chars[a].x0.partial_cmp(&chars[b].x0).unwrap_or(std::cmp::Ordering::Equal));
+        let ink: Vec<usize> = g.iter().copied().filter(|&i| !pyutil::is_space(chars[i].ch)).collect();
+        if ink.is_empty() {
+            continue;
+        }
+        // 글자 폭 중앙값
+        let mut widths: Vec<f64> = ink.iter().map(|&i| (chars[i].x1 - chars[i].x0).max(0.0)).collect();
+        widths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let min_gap = (widths[widths.len() / 2] * SEG_GAP_RATIO).max(SEG_GAP_MIN);
+        let mut segments: Vec<Segment> = vec![];
+        for &i in &ink {
+            let c = &chars[i];
+            let starts_new = match segments.last() {
+                Some(seg) => c.x0 - seg.x1 > min_gap,
+                None => true,
+            };
+            if starts_new {
+                segments.push(Segment { x0: c.x0, x1: c.x1, chars: vec![i] });
+            } else {
+                let seg = segments.last_mut().unwrap();
+                seg.x1 = seg.x1.max(c.x1);
+                seg.chars.push(i);
+            }
+        }
+        let y = chars[g[0]].y;
+        let line_text: String = ink.iter().map(|&i| chars[i].ch).collect::<String>();
+        let caption = super::pdfheading::is_caption(&segments_text(chars, &segments)) || line_text.is_empty();
+        rows.push(TextRow { y, caption, segments, all: g });
+    }
+    rows
+}
+
+// 줄의 덩어리 글을 공백으로 이은 것(캡션 꼴 판정용)
+fn segments_text(chars: &[CharPos], segments: &[Segment]) -> String {
+    let parts: Vec<String> = segments.iter().map(|s| s.chars.iter().map(|&i| chars[i].ch).collect::<String>()).collect();
+    parts.join(" ")
+}
+
+// 표 줄로 쓸 수 있는 줄인지 — 덩어리 2개↑ · 캡션 꼴 아님
+fn is_multi(row: &TextRow) -> bool {
+    row.segments.len() >= 2 && !row.caption
+}
+
+// 후보 줄 묶음의 끝(배타) — 덩어리 2개↑ 줄이 이어지는 동안, 사이 1덩어리 줄은 하나까지, 간격이 크게 벌어지면 끊는다
+fn run_end(rows: &[TextRow], start: usize) -> usize {
+    let mut end = start + 1;
+    let mut gaps: Vec<f64> = vec![];
+    let mut singles: usize = 0;
+    while end < rows.len() {
+        let gap = rows[end - 1].y - rows[end].y;
+        if !gaps.is_empty() {
+            let mut sorted = gaps.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let median = sorted[sorted.len() / 2].max(1.0);
+            if gap > median * TEXT_MAX_ROW_GAP {
+                break;
+            }
+        }
+        if rows[end].caption {
+            break; // 그림 · 표 제목 줄에서 끊는다
+        }
+        if is_multi(&rows[end]) {
+            singles = 0;
+        } else {
+            singles += 1;
+            if singles > 1 {
+                break;
+            }
+        }
+        gaps.push(gap);
+        end += 1;
+    }
+    // 끝의 1덩어리 줄은 뺀다
+    while end > start + 1 && !is_multi(&rows[end - 1]) {
+        end -= 1;
+    }
+    end
+}
+
+//------------------------------------------------------------------
+// 후보 줄 묶음 하나 → 표 (줄글이면 None)
+//------------------------------------------------------------------
+fn run_table(chars: &[CharPos], rows: &[TextRow]) -> Option<Table> {
+    // 1) 칸 경계 — 1pt 칸마다 글이 있는 줄 수를 세고, 줄의 GUTTER_SHARE 이하만 쓰는 띠를 빈 띠로
+    let left = rows.iter().flat_map(|r| r.segments.iter().map(|s| s.x0)).fold(f64::MAX, f64::min);
+    let right = rows.iter().flat_map(|r| r.segments.iter().map(|s| s.x1)).fold(f64::MIN, f64::max);
+    let width = (right - left).ceil() as usize + 1;
+    if width < 2 {
+        return None;
+    }
+    let mut cover = vec![0usize; width];
+    for r in rows {
+        let mut seen = vec![false; width];
+        for s in &r.segments {
+            let a = (s.x0 - left).floor().max(0.0) as usize;
+            let b = ((s.x1 - left).ceil() as usize).min(width - 1);
+            for slot in seen.iter_mut().take(b + 1).skip(a) {
+                *slot = true;
+            }
+        }
+        for (x, hit) in seen.iter().enumerate() {
+            if *hit {
+                cover[x] += 1;
+            }
+        }
+    }
+    let limit = ((rows.len() as f64) * GUTTER_SHARE).floor() as usize;
+    let mut bounds: Vec<f64> = vec![]; // 칸 경계 x(빈 띠 가운데)
+    let mut x = 0usize;
+    while x < width {
+        if cover[x] <= limit {
+            let start = x;
+            while x < width && cover[x] <= limit {
+                x += 1;
+            }
+            let inner = start > 0 && x < width; // 양 끝의 빈 띠는 경계가 아님
+            if inner && (x - start) as f64 >= SEG_GAP_MIN {
+                bounds.push(left + (start + x) as f64 / 2.0);
+            }
+        } else {
+            x += 1;
+        }
+    }
+    if bounds.is_empty() {
+        return None;
+    }
+    let n_cols = bounds.len() + 1;
+    let col_of = |cx: f64| -> usize { bounds.iter().filter(|b| cx > **b).count() };
+
+    // 2) 행 — 기준선 간격이 중앙값보다 훨씬 좁으면 같은 행(꺾인 머리 칸)
+    let mut gaps: Vec<f64> = rows.windows(2).map(|w| w[0].y - w[1].y).collect();
+    gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_gap = if gaps.is_empty() { 0.0 } else { gaps[gaps.len() / 2] };
+    let mut grid: Vec<Vec<String>> = vec![];
+    let mut used: BTreeSet<usize> = BTreeSet::new();
+    let mut prev_y: Option<f64> = None;
+    for r in rows {
+        let merge = match prev_y {
+            Some(py) => py - r.y < median_gap * ROW_MERGE_RATIO,
+            None => false,
+        };
+        if !merge {
+            grid.push(vec![String::new(); n_cols]);
+        }
+        let row = grid.last_mut().unwrap();
+        for s in &r.segments {
+            let text: String = s.chars.iter().map(|&i| chars[i].ch).collect();
+            let center = (s.x0 + s.x1) / 2.0;
+            let cell = &mut row[col_of(center)];
+            if !cell.is_empty() {
+                cell.push(' ');
+            }
+            cell.push_str(text.trim());
+        }
+        for &i in &r.all {
+            used.insert(chars[i].pos);
+        }
+        prev_y = Some(r.y);
+    }
+    // 낱말 사이 공백이 빠진 덩어리 글을 쪽 글 순서로 다시 잇기 — 글자 사이 원래 공백을 살린다
+    let grid = respace_cells(chars, rows, &bounds, grid.len(), median_gap);
+
+    // 3) 줄글 막기
+    let cells: Vec<&String> = grid.iter().flatten().filter(|c| !c.is_empty()).collect();
+    if cells.is_empty() {
+        return None;
+    }
+    let mut lens: Vec<usize> = cells.iter().map(|c| c.chars().count()).collect();
+    lens.sort_unstable();
+    let median_len = lens[lens.len() / 2];
+    let numeric = cells.iter().filter(|c| is_numeric_cell(c)).count();
+    let numeric_share = numeric as f64 / cells.len() as f64;
+    let full_rows = grid.iter().filter(|r| r.iter().filter(|c| !c.is_empty()).count() >= 2).count();
+    let full_share = full_rows as f64 / grid.len().max(1) as f64;
+    let shape_ok = n_cols >= 3 || numeric_share >= TEXT_MIN_NUMERIC;
+    if median_len > TEXT_MAX_MEDIAN || !shape_ok || full_share < TEXT_MIN_FULL_ROWS || grid.len() < TEXT_MIN_ROWS {
+        return None;
+    }
+    // 문장 칸이 많으면 여러 단으로 짠 줄글(좁은 단이라 칸 글은 짧아도 낱말이 많다)
+    let prose = cells.iter().filter(|c| c.split_whitespace().count() >= PROSE_WORDS).count();
+    if prose as f64 > cells.len() as f64 * PROSE_SHARE {
+        return None;
+    }
+    // 빈 칸이 많으면 차트 축 · 흩어진 그림 글
+    let n_cells = grid.len() * n_cols;
+    let empty_share = (n_cells - cells.len()) as f64 / n_cells.max(1) as f64;
+    if empty_share > TEXT_MAX_EMPTY {
+        return None;
+    }
+    // 목차(제목 | 쪽 번호) · 번호 목록(번호 | 글)은 표가 아니다
+    if is_page_ref_column(&grid, n_cols - 1) || is_enumerator_column(&grid, 0) {
+        return None;
+    }
+    let bottom = rows.last().map(|r| r.y).unwrap_or(0.0);
+    let top = rows.first().map(|r| r.y).unwrap_or(0.0);
+    let table = Table { rows: grid, bbox: (left, bottom, right, top), used, regular: false };
+    if !looks_like_table(&table) {
+        return None;
+    }
+    // [디버그] SDP_DEBUG_TABLES 가 있으면 찾은 선 없는 표를 표준 오류로(오판 표본 확인용)
+    if std::env::var_os("SDP_DEBUG_TABLES").is_some() {
+        eprintln!("TEXTTABLE {}x{} y={:.0}~{:.0} {:?}", table.rows.len(), n_cols, bottom, top,
+                  table.rows.iter().take(3).map(|r| r.iter().map(|c| c.chars().take(20).collect::<String>()).collect::<Vec<_>>()).collect::<Vec<_>>());
+    }
+    Some(table)
+}
+
+// 칸 글을 공백까지 살려 다시 만들기 — 칸마다 그 칸 글자를 쪽 글 순서(pos)로 모으고, 글자 사이 공백 글자를 그대로 둔다
+fn respace_cells(chars: &[CharPos], rows: &[TextRow], bounds: &[f64], n_rows: usize, median_gap: f64) -> Vec<Vec<String>> {
+    let n_cols = bounds.len() + 1;
+    let col_of = |cx: f64| -> usize { bounds.iter().filter(|b| cx > **b).count() };
+    let mut grid: Vec<Vec<Vec<usize>>> = vec![vec![vec![]; n_cols]; n_rows];
+    let mut row_no: isize = -1;
+    let mut prev_y: Option<f64> = None;
+    for r in rows {
+        let merge = match prev_y {
+            Some(py) => py - r.y < median_gap * ROW_MERGE_RATIO,
+            None => false,
+        };
+        if !merge {
+            row_no += 1;
+        }
+        let rn = (row_no.max(0) as usize).min(n_rows - 1);
+        for s in &r.segments {
+            let c = col_of((s.x0 + s.x1) / 2.0);
+            // 덩어리 범위 안의 글자(공백 포함)를 칸에
+            for &i in &r.all {
+                let ch = &chars[i];
+                if ch.cx >= s.x0 - 0.5 && ch.cx <= s.x1 + 0.5 {
+                    grid[rn][c].push(i);
+                }
+            }
+            grid[rn][c].push(usize::MAX); // 덩어리 사이 표시 — 공백 하나
+        }
+        prev_y = Some(r.y);
+    }
+    grid.into_iter().map(|row| row.into_iter().map(|idxs| {
+        let mut text = String::new();
+        for i in idxs {
+            if i == usize::MAX {
+                text.push(' ');
+            } else {
+                text.push(chars[i].ch);
+            }
+        }
+        pyutil::split_ws(&text).join(" ")
+    }).collect()).collect()
+}
+
+// 한 열의 찬 칸 중 TEXT_PATTERN_SHARE 이상이 쪽 번호 꼴인지(목차 오른쪽 열)
+fn is_page_ref_column(grid: &[Vec<String>], col: usize) -> bool {
+    column_share(grid, col, &PAGE_REF) >= TEXT_PATTERN_SHARE
+}
+
+// 한 열의 찬 칸 중 TEXT_PATTERN_SHARE 이상이 목록 번호 꼴인지(번호 목록 왼쪽 열) — 2열일 때만
+fn is_enumerator_column(grid: &[Vec<String>], col: usize) -> bool {
+    let n_cols = grid.first().map(|r| r.len()).unwrap_or(0);
+    n_cols == 2 && column_share(grid, col, &ENUMERATOR) >= TEXT_PATTERN_SHARE
+}
+
+// 한 열에서 꼴이 맞는 찬 칸 비율
+fn column_share(grid: &[Vec<String>], col: usize, pattern: &Regex) -> f64 {
+    let filled: Vec<&String> = grid.iter().filter_map(|r| r.get(col)).filter(|c| !c.is_empty()).collect();
+    if filled.is_empty() {
+        return 0.0;
+    }
+    let hits = filled.iter().filter(|c| pattern.is_match(c.trim())).count();
+    hits as f64 / filled.len() as f64
+}
+
+// 숫자 칸인지 — 글자 · 숫자 중 숫자가 절반 이상(69.15 · 10% · (2,900))
+fn is_numeric_cell(cell: &str) -> bool {
+    let alnum: Vec<char> = cell.chars().filter(|c| c.is_alphanumeric()).collect();
+    if alnum.is_empty() {
+        return false;
+    }
+    let digits = alnum.iter().filter(|c| c.is_ascii_digit()).count();
+    digits * 2 >= alnum.len()
 }
 
 //==============================================================
@@ -764,7 +1221,7 @@ mod box_tests {
 
     // 글자 n 개를 (x, y) 부터 가로로 늘어놓기(pos 는 from 부터)
     fn text_at(x: f64, y: f64, n: usize, from: usize) -> Vec<CharPos> {
-        (0..n).map(|k| CharPos { ch: '가', cx: x + k as f64 * 10.0, y, pos: from + k }).collect()
+        (0..n).map(|k| CharPos { ch: '가', cx: x + k as f64 * 10.0, y, pos: from + k, x0: x + k as f64 * 10.0, x1: x + k as f64 * 10.0 }).collect()
     }
 
     // 1열 단계 상자(제목 칸 + 글 칸)는 상자, 글자는 상자 안 것만
@@ -819,7 +1276,7 @@ mod box_tests {
     fn frame_inside_table_is_not_box() {
         let comps = vec![frame(60.0, 510.0, 160.0, 590.0, None)];
         let chars = text_at(65.0, 550.0, 12, 0);
-        let table = Table { rows: vec![], bbox: (50.0, 500.0, 400.0, 700.0), used: BTreeSet::new() };
+        let table = Table { rows: vec![], bbox: (50.0, 500.0, 400.0, 700.0), used: BTreeSet::new(), regular: false };
         assert!(boxes_from(&comps, &chars, &[table], 595.0, 842.0).is_empty());
     }
 
@@ -828,7 +1285,7 @@ mod box_tests {
     fn number_frame_is_not_box() {
         let comps = vec![frame(90.0, 280.0, 400.0, 420.0, None)];
         let chars: Vec<CharPos> = "4,350.3 4,139.6 3,218.1".chars().enumerate()
-            .map(|(k, ch)| CharPos { ch, cx: 100.0 + k as f64 * 8.0, y: 350.0 + (k / 8) as f64 * 20.0, pos: k }).collect();
+            .map(|(k, ch)| CharPos { ch, cx: 100.0 + k as f64 * 8.0, y: 350.0 + (k / 8) as f64 * 20.0, pos: k, x0: 100.0 + k as f64 * 8.0, x1: 100.0 + k as f64 * 8.0 }).collect();
         assert!(boxes_from(&comps, &chars, &[], 595.0, 842.0).is_empty());
     }
 
@@ -843,11 +1300,11 @@ mod box_tests {
         for (r, (left, right)) in rows.iter().enumerate() {
             let y = 690.0 - r as f64 * 20.0;
             for (k, ch) in left.chars().enumerate() {
-                chars.push(CharPos { ch, cx: 70.0 + k as f64 * 9.0, y, pos });
+                chars.push(CharPos { ch, cx: 70.0 + k as f64 * 9.0, y, pos, x0: 70.0 + k as f64 * 9.0, x1: 70.0 + k as f64 * 9.0 });
                 pos += 1;
             }
             for (k, ch) in right.chars().enumerate() {
-                chars.push(CharPos { ch, cx: 500.0 + k as f64 * 6.0, y, pos });
+                chars.push(CharPos { ch, cx: 500.0 + k as f64 * 6.0, y, pos, x0: 500.0 + k as f64 * 6.0, x1: 500.0 + k as f64 * 6.0 });
                 pos += 1;
             }
         }
@@ -860,8 +1317,92 @@ mod box_tests {
     #[test]
     fn hlines_without_inner_vertical_are_not_table() {
         let h: Vec<Seg> = [700.0, 680.0, 660.0, 640.0].iter().map(|&y| (y, 57.0, 538.0)).collect();
-        let chars: Vec<CharPos> = (0..30).map(|k| CharPos { ch: '가', cx: 70.0 + k as f64 * 9.0, y: 690.0, pos: k }).collect();
+        let chars: Vec<CharPos> = (0..30).map(|k| CharPos { ch: '가', cx: 70.0 + k as f64 * 9.0, y: 690.0, pos: k, x0: 70.0 + k as f64 * 9.0, x1: 70.0 + k as f64 * 9.0 }).collect();
         assert!(hline_tables(&h, &[], &chars, &[]).is_empty());
+    }
+
+    // [bong][2026-12-02] 7pt 안의 이웃 경계는 사이에 글자가 없을 때만 한 경계
+    #[test]
+    fn close_boundaries_merge_without_text_between() {
+        let groups = merge_close(&[72.0, 78.0, 138.0, 144.0], &[100.0]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].1, vec![72.0, 78.0]);
+        let kept = merge_close(&[72.0, 78.0], &[75.0]); // 사이에 글자 → 따로
+        assert_eq!(kept.len(), 2);
+    }
+
+    // [bong][2026-12-02] 선 없는 표 — 연도 | 값 | 값 세 칸 다섯 줄은 표, 줄글은 표 아님
+    fn word(text: &str, x: f64, y: f64, pos: &mut usize, out: &mut Vec<CharPos>) {
+        for (k, ch) in text.chars().enumerate() {
+            let x0 = x + k as f64 * 5.0;
+            out.push(CharPos { ch, cx: x0 + 2.0, y, pos: *pos, x0, x1: x0 + 4.0 });
+            *pos += 1;
+        }
+    }
+
+    #[test]
+    fn borderless_numeric_table() {
+        let mut chars = vec![];
+        let mut pos = 0;
+        word("Year", 58.0, 700.0, &mut pos, &mut chars);
+        word("Firm", 170.0, 700.0, &mut pos, &mut chars);
+        word("New", 380.0, 700.0, &mut pos, &mut chars);
+        for (k, (a, b, c)) in [("2012", "10%", "7%"), ("2013", "6%", "8%"), ("2014", "7%", "5%"), ("2015", "3%", "2%")].iter().enumerate() {
+            let y = 682.0 - k as f64 * 18.0;
+            word(a, 58.0, y, &mut pos, &mut chars);
+            word(b, 173.0, y, &mut pos, &mut chars);
+            word(c, 380.0, y, &mut pos, &mut chars);
+        }
+        let tables = text_tables(&chars, &BTreeSet::new());
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].rows[1], vec!["2012".to_string(), "10%".to_string(), "7%".to_string()]);
+    }
+
+    #[test]
+    fn prose_is_not_borderless_table() {
+        let mut chars = vec![];
+        let mut pos = 0;
+        for k in 0..6 {
+            let y = 700.0 - k as f64 * 14.0;
+            word("This is a long sentence of body", 58.0, y, &mut pos, &mut chars);
+            word("text that continues here again", 300.0, y, &mut pos, &mut chars);
+        }
+        assert!(text_tables(&chars, &BTreeSet::new()).is_empty());
+    }
+
+    // [bong][2026-12-02] 점선 없는 목차(제목 | 쪽 번호) · 번호 목록(번호 | 글)은 선 없는 표가 아니다
+    #[test]
+    fn toc_and_numbered_list_are_not_borderless_tables() {
+        let mut chars = vec![];
+        let mut pos = 0;
+        for (k, (t, n)) in [("Executive Summary", "4"), ("Legal Framework", "6"), ("Election Board", "11"), ("Civil Society", "15")].iter().enumerate() {
+            let y = 700.0 - k as f64 * 16.0;
+            word(t, 72.0, y, &mut pos, &mut chars);
+            word(n, 500.0, y, &mut pos, &mut chars);
+        }
+        assert!(text_tables(&chars, &BTreeSet::new()).is_empty());
+        let mut chars = vec![];
+        let mut pos = 0;
+        for k in 0..4 {
+            let y = 700.0 - k as f64 * 16.0;
+            word(&format!("{}.", k + 2), 72.0, y, &mut pos, &mut chars);
+            word("Look into the eyepiece", 110.0, y, &mut pos, &mut chars);
+        }
+        assert!(text_tables(&chars, &BTreeSet::new()).is_empty());
+    }
+
+    // 좁은 여러 단 줄글(칸마다 낱말 많음)은 선 없는 표가 아니다
+    #[test]
+    fn narrow_column_prose_is_not_borderless_table() {
+        let mut chars = vec![];
+        let mut pos = 0;
+        for k in 0..5 {
+            let y = 700.0 - k as f64 * 12.0;
+            word("is to be used as a", 60.0, y, &mut pos, &mut chars);
+            word("shall be under no ob", 220.0, y, &mut pos, &mut chars);
+            word("the terms of use of", 380.0, y, &mut pos, &mut chars);
+        }
+        assert!(text_tables(&chars, &BTreeSet::new()).is_empty());
     }
 
     // 쪽 맨 위 띠 안의 틀(머리말 상자)은 상자 아님
