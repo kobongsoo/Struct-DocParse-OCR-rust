@@ -21,7 +21,13 @@ use crate::pyutil;
 pub const TOL: f64 = 2.0; // 같은 선·같은 좌표로 보는 차이(pt)
 pub const THIN: f64 = 2.5; // 이보다 얇으면 선
 pub const MIN_SEG: f64 = 3.0; // 이보다 짧은 선은 무시(글자 장식·밑줄 조각)
-pub const MAX_PATHS: usize = 5000; // 경로가 이보다 많으면 그림 쪽으로 보고 건너뜀(속도 방어)
+pub const MAX_PATHS: usize = 5000; // [bong][2026-12-02] 점선 잇기 뒤 선(가로 + 세로)이 이보다 많으면 그림 쪽으로 보고 건너뜀(속도 방어)
+pub const RAW_MAX_PATHS: usize = 50000; // [bong][2026-12-02] 원본 경로 상한 — 점선 통계표는 점 조각만 5천~7천 개(설계서 6D)
+pub const DOT_JOIN_MAX_GAP: f64 = 6.0;  // [bong][2026-12-02] 점 조각 사이 틈이 이보다 크면 잇지 않는다
+pub const DOT_JOIN_MIN_GAP: f64 = 2.0;  // 틈 허용치 하한(길이 0 인 점도 이어지게)
+pub const DOT_JOIN_GAP_RATIO: f64 = 3.0; // 틈 허용치 = 조각 길이 × 이 배(하한 · 상한 사이)
+pub const DOT_LINE_MIN: f64 = 20.0;     // 이은 점선이 이보다 짧으면 버린다(글자 장식 · 점 몇 개)
+const DOT_ALIGN_TOL: f64 = 0.6;         // 같은 직선 위로 볼 점 중심 차(pt)
 const MIN_REAL_ROWS: usize = 2; // 서로 다른 글이 2칸 이상인 행이 이만큼은 있어야 표
 const MIN_REAL_SHARE: f64 = 0.5; // …그리고 그런 행이 전체 행의 이 비율 이상
 const MAX_EMPTY_SHARE: f64 = 0.5; // 빈 칸이 이 비율을 넘으면 장식 상자
@@ -338,6 +344,179 @@ pub fn tables_from(comps: &[(Vec<Seg>, Vec<Seg>)], chars: &[CharPos]) -> Vec<Tab
 }
 
 //==============================================================
+// [bong][2026-12-02] 점선 잇기 (PDF구조개선 설계서 6D-1)
+//=> 점선 통계표는 행 · 열 경계를 0.5pt 짜리 점 수천 개로 그린다. MIN_SEG(3pt) 미만이라 통째로 버려져
+//   표를 하나도 못 찾았다. 점을 모아 같은 y(가로) · 같은 x(세로) 위에서 촘촘히 이어지면 선 하나로 잇는다.
+//==============================================================
+
+//------------------------------------------------------------------
+// 점 조각들 → 가로선 · 세로선
+//=> 가로: 중심 y 가 DOT_ALIGN_TOL 안인 점끼리 x 순으로 보고, 틈이 (조각 길이 × 3, 2~6pt) 이하면 잇는다.
+//   세로도 같게. 이은 길이가 DOT_LINE_MIN 이상인 것만 선으로 낸다.
+//   세로 점선의 점은 가로로는 서로 멀어(열 간격) 이어지지 않고, 가로 점선도 반대로 같다.
+//
+// -in: dots = 점 조각 (가운데 x, 가운데 y, 긴 변 길이)
+// -out: (가로선 목록, 세로선 목록) — Seg 꼴
+//------------------------------------------------------------------
+pub fn join_dots(dots: &[(f64, f64, f64)]) -> (Vec<Seg>, Vec<Seg>) {
+    // 가로: (y, x, 길이) 로 바꿔 한 축 잇기, 세로: (x, y, 길이)
+    let horizontal: Vec<(f64, f64, f64)> = dots.iter().map(|&(x, y, len)| (y, x, len)).collect();
+    let vertical: Vec<(f64, f64, f64)> = dots.iter().map(|&(x, y, len)| (x, y, len)).collect();
+    (join_axis(&horizontal), join_axis(&vertical))
+}
+
+//------------------------------------------------------------------
+// 한 축으로 점 잇기
+// -in: pts = (직선 좌표, 진행 좌표, 조각 길이) — 가로면 (y, x, 길이)
+// -out: 이은 선(직선 좌표, 시작, 끝) 중 DOT_LINE_MIN 이상
+//------------------------------------------------------------------
+fn join_axis(pts: &[(f64, f64, f64)]) -> Vec<Seg> {
+    // 1) 직선 좌표 → 진행 좌표 순으로 정렬
+    let mut sorted: Vec<(f64, f64, f64)> = pts.to_vec();
+    sorted.sort_by(|a, b| {
+        let by_line = a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal);
+        by_line.then(a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    // 2) 직선 좌표가 가까운 점끼리 한 무리(같은 직선)
+    let mut lines: Vec<Vec<(f64, f64, f64)>> = vec![];
+    for p in sorted {
+        let joins = match lines.last() {
+            Some(group) => (p.0 - group[0].0).abs() <= DOT_ALIGN_TOL,
+            None => false,
+        };
+        if joins {
+            lines.last_mut().unwrap().push(p);
+        } else {
+            lines.push(vec![p]);
+        }
+    }
+    // 3) 무리마다 진행 순으로 보며 틈이 좁으면 잇는다
+    let mut out: Vec<Seg> = vec![];
+    for mut group in lines {
+        if group.len() < 2 {
+            continue;
+        }
+        group.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        let at = group.iter().map(|p| p.0).sum::<f64>() / group.len() as f64; // 직선 좌표는 평균
+        let mut start = group[0].1 - group[0].2 / 2.0;
+        let mut end = group[0].1 + group[0].2 / 2.0;
+        for p in group.iter().skip(1) {
+            let piece_start = p.1 - p.2 / 2.0;
+            let piece_end = p.1 + p.2 / 2.0;
+            let gap = piece_start - end;
+            let allowed = (p.2 * DOT_JOIN_GAP_RATIO).max(DOT_JOIN_MIN_GAP).min(DOT_JOIN_MAX_GAP);
+            if gap <= allowed {
+                end = end.max(piece_end); // 이어짐
+            } else {
+                if end - start >= DOT_LINE_MIN {
+                    out.push((at, start, end));
+                }
+                start = piece_start;
+                end = piece_end;
+            }
+        }
+        if end - start >= DOT_LINE_MIN {
+            out.push((at, start, end));
+        }
+    }
+    out
+}
+
+//==============================================================
+// [bong][2026-12-02] 바깥 세로선 없는 가로선 표 (PDF구조개선 설계서 6D-3)
+//=> 가로선만 위아래로 쌓고 바깥 세로선은 없는 표(1_4 36쪽 `IPC - Sub Class | 출원건수`)는 세로선이 2개가 안 돼
+//   선 묶음(components)이 되지 못한다. 같은 x 범위로 쌓인 가로선이 HLINE_MIN_ROWS 개 이상이고 그 안에 안쪽
+//   세로선이 하나 이상 있으면, 쌓인 가로선의 양 끝을 바깥 세로선으로 보고 build 에 넘긴다.
+//   안쪽 세로선도 없는 표(글 정렬로만 열을 나눈 표)는 오판 위험이 커서 이번에는 찾지 않는다.
+//==============================================================
+const HLINE_MIN_ROWS: usize = 3;          // 쌓인 가로선이 이만큼 이상이어야 표 후보
+const HLINE_EDGE_TOL: f64 = 4.0;          // 가로선 양 끝 x 가 이 안이면 같은 표의 선
+const HLINE_MAX_GAP: f64 = 80.0;          // 이웃 가로선 간격이 이보다 크면 다른 표
+const HLINE_INNER_COVER: f64 = 0.5;       // 안쪽 세로선이 표 높이의 이 비율 이상을 덮어야 열 경계
+
+//------------------------------------------------------------------
+// 가로선 표 찾기 (진입점)
+// -in: h, v = 쪽의 가로 · 세로선 / chars = 쪽 글자 / existing = 이미 찾은 표(그 안의 선은 보지 않는다)
+// -out: 새로 찾은 표 목록
+//------------------------------------------------------------------
+pub fn hline_tables(h: &[Seg], v: &[Seg], chars: &[CharPos], existing: &[Table]) -> Vec<Table> {
+    // 1) 이미 찾은 표 안에 든 가로선은 뺀다
+    let inside_table = |seg: &Seg| -> bool {
+        existing.iter().any(|t| {
+            let (tx0, ty0, tx1, ty1) = t.bbox;
+            seg.0 >= ty0 - TOL && seg.0 <= ty1 + TOL && seg.1 >= tx0 - TOL && seg.2 <= tx1 + TOL
+        })
+    };
+    let mut free: Vec<Seg> = h.iter().copied().filter(|s| !inside_table(s)).collect();
+    // 2) 양 끝 x 가 같은 가로선끼리 무리 짓기
+    free.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut groups: Vec<Vec<Seg>> = vec![];
+    for seg in free {
+        let found = groups.iter_mut().find(|g| (g[0].1 - seg.1).abs() <= HLINE_EDGE_TOL && (g[0].2 - seg.2).abs() <= HLINE_EDGE_TOL);
+        match found {
+            Some(g) => g.push(seg),
+            None => groups.push(vec![seg]),
+        }
+    }
+    // 3) 무리를 위아래 간격으로 끊어 '쌓인 가로선 덩어리'로, 덩어리마다 표 만들기
+    let mut out: Vec<Table> = vec![];
+    for mut group in groups {
+        group.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut run: Vec<Seg> = vec![];
+        for seg in group {
+            let breaks = match run.last() {
+                Some(last) => seg.0 - last.0 > HLINE_MAX_GAP,
+                None => false,
+            };
+            if breaks {
+                if let Some(t) = hline_run_table(&run, v, chars) {
+                    out.push(t);
+                }
+                run.clear();
+            }
+            run.push(seg);
+        }
+        if let Some(t) = hline_run_table(&run, v, chars) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+// 쌓인 가로선 덩어리 하나 → 표 (안쪽 세로선이 없거나 표 꼴이 아니면 None)
+fn hline_run_table(run: &[Seg], v: &[Seg], chars: &[CharPos]) -> Option<Table> {
+    let ys = cluster(&run.iter().map(|s| s.0).collect::<Vec<_>>());
+    if ys.len() < HLINE_MIN_ROWS {
+        return None;
+    }
+    // 1) 덩어리 범위
+    let x0 = run.iter().map(|s| s.1).fold(f64::MAX, f64::min);
+    let x1 = run.iter().map(|s| s.2).fold(f64::MIN, f64::max);
+    let y0 = ys[0];
+    let y1 = ys[ys.len() - 1];
+    let height = (y1 - y0).max(1e-6);
+    // 2) 안쪽 세로선 — x 가 안쪽이고 표 높이의 절반 이상을 덮는 것
+    let mut inner: Vec<Seg> = vec![];
+    for &(x, s0, s1) in v {
+        let is_inside = x > x0 + TOL && x < x1 - TOL;
+        let covered = (s1.min(y1) - s0.max(y0)).max(0.0);
+        if is_inside && covered >= height * HLINE_INNER_COVER {
+            inner.push((x, s0.max(y0), s1.min(y1)));
+        }
+    }
+    if inner.is_empty() {
+        return None;
+    }
+    // 3) 바깥 세로선을 가로선 양 끝에 세워 build 로 — 가로선은 범위 끝까지 늘려 칸 경계가 끊기지 않게
+    let mut v_all = inner;
+    v_all.push((x0, y0, y1));
+    v_all.push((x1, y0, y1));
+    let h_all: Vec<Seg> = ys.iter().map(|&y| (y, x0, x1)).collect();
+    let table = build(&h_all, &v_all, chars)?;
+    if looks_like_table(&table.rows) { Some(table) } else { None }
+}
+
+//==============================================================
 // [bong][2026-12-02] 상자 찾기 (PDF구조개선 설계서 4-1) — 표가 아닌 닫힌 테두리 상자
 //=> 단계 상자(① 요소기술 도출 …) · 테두리 글 상자는 1열이라 build 가 표로 받지 않고 버린다.
 //   버리기 전에 한 번 더 보고 아래 조건을 모두 채우면 "상자"로 돌려준다 — pdf.rs 가 상자 글을 본문에서 빼
@@ -547,6 +726,32 @@ pub fn boxes_from(comps: &[(Vec<Seg>, Vec<Seg>)], chars: &[CharPos], tables: &[T
 mod box_tests {
     use super::*;
 
+    // [bong][2026-12-02] 점선 잇기 — 1.2pt 간격 0.5pt 점 50개는 가로선 하나, 세로 점선도, 멀리 떨어진 점은 안 이음
+    #[test]
+    fn dots_join_into_lines() {
+        let mut dots: Vec<(f64, f64, f64)> = vec![];
+        for k in 0..50 {
+            dots.push((100.0 + k as f64 * 1.2, 300.0, 0.5)); // 가로 점선 (100 ~ 159)
+        }
+        for k in 0..40 {
+            dots.push((278.0, 400.0 + k as f64 * 1.2, 0.0)); // 세로 점선 — 길이 0 인 점
+        }
+        dots.push((500.0, 300.0, 0.5)); // 외딴 점
+        let (h, v) = join_dots(&dots);
+        assert_eq!(h.len(), 1);
+        assert!((h[0].0 - 300.0).abs() < 0.01 && h[0].1 < 100.0 && h[0].2 > 158.0);
+        assert_eq!(v.len(), 1);
+        assert!((v[0].0 - 278.0).abs() < 0.01);
+    }
+
+    // 점 몇 개(20pt 미만)는 선이 아니다
+    #[test]
+    fn few_dots_are_not_line() {
+        let dots: Vec<(f64, f64, f64)> = (0..5).map(|k| (100.0 + k as f64 * 1.2, 300.0, 0.5)).collect();
+        let (h, v) = join_dots(&dots);
+        assert!(h.is_empty() && v.is_empty());
+    }
+
     // 사각형 테두리(가로 2 · 세로 2) + 가운데 가로 구분선
     fn frame(x0: f64, y0: f64, x1: f64, y1: f64, mid: Option<f64>) -> (Vec<Seg>, Vec<Seg>) {
         let mut h = vec![(y0, x0, x1), (y1, x0, x1)];
@@ -625,6 +830,38 @@ mod box_tests {
         let chars: Vec<CharPos> = "4,350.3 4,139.6 3,218.1".chars().enumerate()
             .map(|(k, ch)| CharPos { ch, cx: 100.0 + k as f64 * 8.0, y: 350.0 + (k / 8) as f64 * 20.0, pos: k }).collect();
         assert!(boxes_from(&comps, &chars, &[], 595.0, 842.0).is_empty());
+    }
+
+    // [bong][2026-12-02] 바깥 세로선 없는 가로선 표 — 가로선 4개 + 안쪽 세로선 1개 → 2열 표
+    #[test]
+    fn hline_table_without_outer_verticals() {
+        let h: Vec<Seg> = [700.0, 680.0, 660.0, 640.0].iter().map(|&y| (y, 57.0, 538.0)).collect();
+        let v = vec![(490.0, 640.0, 700.0)];
+        let mut chars = vec![];
+        let rows = [("IPC 분류 이름", "건수"), ("디지털 데이터처리", "594"), ("이미지 데이터 처리", "33")];
+        let mut pos = 0;
+        for (r, (left, right)) in rows.iter().enumerate() {
+            let y = 690.0 - r as f64 * 20.0;
+            for (k, ch) in left.chars().enumerate() {
+                chars.push(CharPos { ch, cx: 70.0 + k as f64 * 9.0, y, pos });
+                pos += 1;
+            }
+            for (k, ch) in right.chars().enumerate() {
+                chars.push(CharPos { ch, cx: 500.0 + k as f64 * 6.0, y, pos });
+                pos += 1;
+            }
+        }
+        let tables = hline_tables(&h, &v, &chars, &[]);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].rows[1], vec!["디지털 데이터처리".to_string(), "594".to_string()]);
+    }
+
+    // 안쪽 세로선이 없는 가로선 무리(문단 사이 줄 · 밑줄)는 표 아님
+    #[test]
+    fn hlines_without_inner_vertical_are_not_table() {
+        let h: Vec<Seg> = [700.0, 680.0, 660.0, 640.0].iter().map(|&y| (y, 57.0, 538.0)).collect();
+        let chars: Vec<CharPos> = (0..30).map(|k| CharPos { ch: '가', cx: 70.0 + k as f64 * 9.0, y: 690.0, pos: k }).collect();
+        assert!(hline_tables(&h, &[], &chars, &[]).is_empty());
     }
 
     // 쪽 맨 위 띠 안의 틀(머리말 상자)은 상자 아님

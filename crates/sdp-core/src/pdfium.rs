@@ -572,6 +572,9 @@ pub fn sort_extra(v: &mut [ExtraText]) {
     });
 }
 
+// [bong][2026-12-02] 가로선이 이보다 적으면 표 · 상자를 찾지 않는다(세로선은 가로선 표 때문에 1개면 된다)
+const HLINE_ROWS_MIN: usize = 2;
+
 //------------------------------------------------------------------
 // 쪽 하나의 테두리 표 찾기 (Python pdftable.find_tables)
 //=> 선이 없는 쪽은 선만 세고 바로 끝난다(대부분의 본문 쪽). 선이 서로 닿는 묶음이 있을 때만
@@ -586,22 +589,34 @@ unsafe fn page_tables(a: &Api, page: Page, chars: Option<Vec<crate::docmodel::pd
     use crate::docmodel::pdftable as T;
     let (mut h, mut v) = (vec![], vec![]);
     let mut n = 0usize;
-    match walk_paths(a, page, false, 0, &mut h, &mut v, &mut n) {
+    let mut dots: Vec<(f64, f64, f64)> = vec![]; // [bong][2026-12-02] 점선 조각
+    match walk_paths(a, page, false, 0, &mut h, &mut v, &mut dots, &mut n) {
         Ok(true) => {}
         _ => return (vec![], vec![]), // 실패했거나 경로가 너무 많다(그림 쪽)
     }
-    if h.len() < 2 || v.len() < 2 {
+    // [bong][2026-12-02] 점선 잇기(설계서 6D-1) — 이은 뒤의 선 수로 그림 쪽을 거른다(6D-2)
+    let (dot_h, dot_v) = T::join_dots(&dots);
+    h.extend(dot_h);
+    v.extend(dot_v);
+    if h.len() + v.len() > T::MAX_PATHS {
+        return (vec![], vec![]);
+    }
+    // [bong][2026-12-02] 가로선 표는 세로선이 1개뿐이어도 될 수 있어 세로선 조건은 1개로 낮춘다
+    if h.len() < HLINE_ROWS_MIN || v.is_empty() {
         return (vec![], vec![]);
     }
     let comps = T::components(&h, &v);
-    if comps.is_empty() {
-        return (vec![], vec![]);
-    }
     let chars = match chars {
         Some(c) => c,
         None => return (vec![], vec![]),
     };
-    let tables = T::tables_from(&comps, &chars);
+    let mut tables = T::tables_from(&comps, &chars);
+    // [bong][2026-12-02] 바깥 세로선 없는 가로선 표(설계서 6D-3) — 표로 받은 범위 밖의 가로선 무리에서
+    let hline = T::hline_tables(&h, &v, &chars, &tables);
+    if !hline.is_empty() {
+        tables.extend(hline);
+        tables.sort_by(|a, b| b.bbox.3.partial_cmp(&a.bbox.3).unwrap_or(std::cmp::Ordering::Equal)); // 위 → 아래
+    }
     // 상자 — 쪽 크기(회전 전 좌표, 글자 · 경로 좌표와 같은 공간)로 쪽 테두리를 거른다
     let boxes = if want_boxes {
         let (page_w, page_h) = ((a.page_width)(page) as f64, (a.page_height)(page) as f64);
@@ -619,9 +634,12 @@ unsafe fn page_tables(a: &Api, page: Page, chars: Option<Vec<crate::docmodel::pd
 // -out: Ok(true) = 다 읽음 / Ok(false) = 경로가 MAX_PATHS 를 넘음 / Err = pdfium 실패
 //------------------------------------------------------------------
 #[allow(clippy::too_many_arguments)]
+// [bong][2026-12-02] dots = MIN_SEG 보다 작은 점 조각(가운데 x, y, 긴 변) — 점선 잇기용. 원본 경로 상한은 RAW_MAX_PATHS
+#[allow(clippy::too_many_arguments)]
 unsafe fn walk_paths(a: &Api, parent: *mut c_void, is_form: bool, level: usize,
-                     h: &mut Vec<(f64, f64, f64)>, v: &mut Vec<(f64, f64, f64)>, n: &mut usize) -> Result<bool, ()> {
-    use crate::docmodel::pdftable::{MAX_PATHS, MIN_SEG, THIN};
+                     h: &mut Vec<(f64, f64, f64)>, v: &mut Vec<(f64, f64, f64)>, dots: &mut Vec<(f64, f64, f64)>,
+                     n: &mut usize) -> Result<bool, ()> {
+    use crate::docmodel::pdftable::{RAW_MAX_PATHS, MIN_SEG, THIN};
     let count = if is_form { (a.form_count_objects)(parent) } else { (a.page_count_objects)(parent) };
     if count < 0 {
         return Err(());
@@ -634,7 +652,7 @@ unsafe fn walk_paths(a: &Api, parent: *mut c_void, is_form: bool, level: usize,
         let kind = (a.obj_get_type)(obj);
         if kind == PAGEOBJ_PATH {
             *n += 1;
-            if *n > MAX_PATHS {
+            if *n > RAW_MAX_PATHS {
                 return Ok(false);
             }
             let (mut l, mut b, mut r, mut t) = (0f32, 0f32, 0f32, 0f32);
@@ -653,9 +671,12 @@ unsafe fn walk_paths(a: &Api, parent: *mut c_void, is_form: bool, level: usize,
                 h.push((t, l, r));
                 v.push((l, b, t));
                 v.push((r, b, t));
+            } else if w <= MIN_SEG && ht <= MIN_SEG {
+                // [bong][2026-12-02] 점 · 짧은 줄 조각 — 점선 잇기에 넘긴다
+                dots.push(((l + r) / 2.0, (b + t) / 2.0, w.max(ht)));
             }
         }
-        if kind == PAGEOBJ_FORM && level < FORM_MAX_DEPTH - 1 && !walk_paths(a, obj, true, level + 1, h, v, n)? {
+        if kind == PAGEOBJ_FORM && level < FORM_MAX_DEPTH - 1 && !walk_paths(a, obj, true, level + 1, h, v, dots, n)? {
             return Ok(false);
         }
     }
