@@ -3,6 +3,7 @@
 //    1) 정제 — 토크나이저를 죽이는 문자 제거
 //    2) 표 정리 — 한 칸짜리 표(글상자)는 문단으로, 나머지는 셀을 한 줄로 다듬어 렌더링
 //    3) 목차 표시 — 점선 리더 + 쪽번호 줄이 이어지면 toc(청크 제외)
+//    3-1) [bong][2026-12-02] PDF 공백 접기 — 글 블록 줄마다 앞뒤 공백 떼기 · 2칸↑ 공백을 1칸으로(목차 꼴 줄 제외)
 //    4) 제목 폴백 — 파일 제목이 너무 적으면 정규식(structure)으로 추측
 //    5) 무손실 검사 — 제외된 글자가 지나치게 많으면 평문 폴백
 //------------------------------------------------------------------
@@ -40,6 +41,7 @@ pub fn finalize(doc: &mut Document) {
     doc.blocks.retain(|b| b.synthetic || !pyutil::strip(&b.text).is_empty()
         || (b.kind == B::TABLE && b.rows.as_ref().map(|r| !r.is_empty()).unwrap_or(false)));
     mark_toc(doc);
+    squeeze_pdf_spaces(doc); // [bong][2026-12-02] 목차 판정(\s{6,} 쪽번호) 뒤에 접어야 목차가 그대로 잡힌다
     heading_fallback(doc);
     lossless_check(doc);
 }
@@ -140,6 +142,47 @@ fn mark_toc(doc: &mut Document) {
         close(&mut run, &mut doc.blocks);
     }
     close(&mut run, &mut doc.blocks);
+}
+
+//------------------------------------------------------------------
+// 3-1) [bong][2026-12-02] PDF 공백 접기 (PDF구조개선 설계서 5장)
+//=> PDF 글자층에서 온 글 블록에 남은 겹친 공백을 정리한다.
+//    1) 줄마다 앞뒤 공백을 뗀다 — 정제(sanitize)가 못 읽은 글자(U+FFFE)를 공백으로 바꾸며 생긴 것 포함
+//    2) 줄 안 공백 2칸 이상 → 1칸. 단 목차 꼴 줄(TOC_LINE: 점선 · 긴 공백 + 쪽 번호)은 그대로(원문 모양 보존)
+//    3) 표 · 코드 · 목차 블록은 손대지 않는다. PDF 가 아닌 형식은 그대로(0.5.x 결과와 같게)
+//------------------------------------------------------------------
+const SQUEEZE_KINDS: &[&str] = &[B::PARAGRAPH, B::HEADING, B::LIST_ITEM, B::CAPTION, B::HEADER, B::FOOTER];
+static MULTI_SPACE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[ \t\u{a0}\u{3000}]{2,}").unwrap());
+
+fn squeeze_pdf_spaces(doc: &mut Document) {
+    if doc.format != "pdf" {
+        return;
+    }
+    for b in doc.blocks.iter_mut() {
+        if !SQUEEZE_KINDS.contains(&b.kind) || b.synthetic {
+            continue;
+        }
+        b.text = squeeze_text(&b.text);
+    }
+}
+
+//------------------------------------------------------------------
+// 블록 글 하나 접기 — 줄(\n)마다 따로
+// -in : text = '  (시장전망)  자가학습  기반 '
+// -out: '(시장전망) 자가학습 기반'
+//------------------------------------------------------------------
+fn squeeze_text(text: &str) -> String {
+    let mut lines: Vec<String> = vec![];
+    for line in text.split('\n') {
+        let trimmed = pyutil::strip(line);
+        // 목차 꼴 줄은 긴 공백 + 쪽 번호 모양을 그대로 둔다
+        if TOC_LINE.is_match(trimmed) {
+            lines.push(trimmed.to_string());
+            continue;
+        }
+        lines.push(MULTI_SPACE.replace_all(trimmed, " ").to_string());
+    }
+    lines.join("\n")
 }
 
 // 4) 제목 폴백
@@ -249,5 +292,40 @@ fn lossless_check(doc: &mut Document) {
         doc.warnings.push(format!("제외 블록이 본문의 {:.0}% — 표시 오류로 보고 평문 폴백",
                                   (1.0 - kept as f64 / total as f64) * 100.0));
         doc.raw_text = Some(doc.full_text());
+    }
+}
+
+#[cfg(test)]
+mod squeeze_tests {
+    use super::*;
+
+    // [bong][2026-12-02] 줄마다 앞뒤 공백 떼기 · 겹친 공백 1칸 · 여러 줄 상자 글은 줄 구조 유지
+    #[test]
+    fn squeeze_collapses_spaces() {
+        assert_eq!(squeeze_text("  (시장전망)  자가학습   기반 "), "(시장전망) 자가학습 기반");
+        assert_eq!(squeeze_text("8    전략품목"), "8 전략품목");
+        assert_eq!(squeeze_text("① 요소기술 도출 \n •전략품목  현황 분석"), "① 요소기술 도출\n•전략품목 현황 분석");
+    }
+
+    // 목차 꼴 줄(긴 공백 + 쪽 번호)은 그대로
+    #[test]
+    fn squeeze_keeps_toc_lines() {
+        assert_eq!(squeeze_text("1. 개요        3"), "1. 개요        3");
+        assert_eq!(squeeze_text("가. 정의  ········ 12"), "가. 정의  ········ 12");
+    }
+
+    // PDF 가 아닌 문서는 손대지 않는다
+    #[test]
+    fn squeeze_only_pdf() {
+        let mut doc = Document::new("docx", "t");
+        doc.blocks.push(Block::new(B::PARAGRAPH, "가  나"));
+        squeeze_pdf_spaces(&mut doc);
+        assert_eq!(doc.blocks[0].text, "가  나");
+        let mut pdf = Document::new("pdf", "t");
+        pdf.blocks.push(Block::new(B::PARAGRAPH, "가  나"));
+        pdf.blocks.push(Block::table(vec![vec!["a  b".to_string()]], 0));
+        squeeze_pdf_spaces(&mut pdf);
+        assert_eq!(pdf.blocks[0].text, "가 나");
+        assert_eq!(pdf.blocks[1].rows.as_ref().unwrap()[0][0], "a  b"); // 표 칸은 그대로
     }
 }
