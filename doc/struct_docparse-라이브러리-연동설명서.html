@@ -201,7 +201,7 @@ footer { color: var(--muted); font-size: 13px; border-top: 1px solid var(--rule)
     "orient": true,           // 0.1.1~ 누운 · 뒤집힌 스캔 쪽을 바로 세워 OCR(쪽 방향 보정) — false 면 이전과 같음
     "orient_flip": false      // 0.1.1~ 바로 선 쪽도 뒤집힘(180°)을 확인 — 기본 끔(누운 쪽만 판별). 켜면 바로 선 쪽마다 0.02~0.31초가 붙는다
   },
-  "pdf": {"tables": true, "infer_headings": false},
+  "pdf": {"tables": true, "infer_headings": "style", "boxes": true},  // [bong][2026-12-02] 0.6.0~ 예정: infer_headings "style"(기본) · "size"(= true, 옛 규칙) · false, boxes = 테두리 상자 묶기
   "runtime": {"pdfium": "…", "onnxruntime": "…"},
   "log": {"level": "warn"},   // warn | info | off
   "extra_text": true,         // 0.2.0~ 본문 밖 글(PDF 글상자 · 서식 칸 · docx 메모 · SmartArt) 읽기 — false 면 0.1.x 와 같은 본문

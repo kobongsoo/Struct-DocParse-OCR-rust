@@ -237,6 +237,23 @@ DecideRAG 에 붙여 보며 찾은 기법을 옵션으로 더했다. **모두 �
 - 비교 시험: `scripts\compare_md_text.bat` · `bash scripts/compare_md_text.sh` → `work/md_vs_text/report.md` (같은 parse 결과로 text ↔ md 추출 · 청크를 나란히, 옵션을 안 주면 0.4.0 과 같은지도 확인)
 - 자세한 규칙: 연동설명서 요약 "마크다운(MD)으로 받기", 설계서 `plan/MD출력_설계서_20261129.md`
 
+### PDF 구조 개선 — 제목 · 캡션 · 상자 · 점선 표 · 공백 (0.6.0 예정) — [bong][2026-12-02]
+
+PDF 글자층 블록의 구조를 바로잡는다. 설계서 `plan/PDF구조개선_제목·상자·공백_설계서_20261202.md`. PDF 만 바뀌고 다른 형식은 그대로다.
+
+| | 내용 | 끄는 법 |
+|---|---|---|
+| 제목 판정 v2 | 글자 모양(높이 · 굵기 · 글꼴) + 번호 사다리(`Ⅰ.` › `1.` › `1.1` › `가.` › `1)` › `(1)` › `①` › `◎`) + 단독 줄을 함께 보는 점수제. 문서마다 제목 스타일을 배우고, 같은 번호 꼴은 문서 안에서 늘 같은 수준. 책갈피가 있으면 책갈피 제목이 먼저. 글머리 항목 · 서술 문장(`…합니다.`) · 꺾인 문단 줄 · 표 행은 제목이 아니다 | `pdf.infer_headings`: `"style"`(기본) · `"size"`(= `true`, 0.5.1 까지의 글자 크기 규칙) · `false` |
+| 캡션 | `[ … ]` · `표 1-2-1` · `그림 3` · `(단위 : …)` · `(Base : …)` · `* 출처:` 와 차트 위 제목 줄 · 제목 띠 → `caption` 블록 | 제목 판정과 함께 |
+| 상자 묶기 | 표가 아닌 닫힌 테두리(단계 상자 · 글 상자) 안 글을 문단 블록 하나로(줄 사이 `\n`, 꺾인 글머리 잇기). 나란한 상자는 왼쪽 → 오른쪽 | `pdf.boxes`: `false` |
+| 점선 · 가로선 표 | 0.5pt 점 수천 개로 그린 점선을 선으로 이어 통계표를 찾고, 바깥 세로선 없는 가로선 표도 찾는다 | `pdf.tables`: `false`(표 전체) |
+| 공백 접기 | 글 블록 줄 앞뒤 공백 · 2칸↑ 공백을 1칸으로(목차 꼴 줄 · 표 · 코드는 그대로) | — |
+
+- 정답지 43쪽(`pdf-bench/gold`, OCR 끔): 제목 정밀도 · 재현율 75.0% · 4.2% → 100% · 100%, 수준 일치 100%, 캡션 재현율 0% → 94.7%, 상자 묶음 0% → 100%, 블록 보존율 94.5% → 100%, 점선 통계표 칸 0% → 99.4%(선 그린 표 99.6% 그대로)
+- 정부 보고서 PDF 24개(1,963쪽): 줄보존율 0.9603 → 0.9609, 쪽당 시간 0.5.1 대비 +7%대
+- `blocks_version` 9 → 10 — PDF 결과를 저장한 호스트는 다시 만든다. `chunk_version` 2 · ABI 1 그대로
+- 디버그: 환경변수 `SDP_DEBUG_HEADING=1`(덩어리 점수) · `=all`(모든 줄 모양) · `SDP_DEBUG_BOXES=1`(상자) 이 표준 오류에 찍힌다
+
 ## 같음 검증 (분리 전 SimpleRAG 와 글자 하나까지 같은지)
 
 분리 전 SimpleRAG 는 OCR 구조 분석 · 본문 밖 글이 없으므로 `--no-layout --no-extra-text` 로 비교한다(블록 버전 5 출력).
@@ -263,7 +280,7 @@ SimpleRAG `rust/simplerag/src/docparse.rs` 가 exe 옆 `struct_docparse.dll`(또
   - Windows: `struct_docparse.dll` · `sdp.exe` 파일 속성 '자세히' 탭에 파일 버전 · 제품 이름 · 저작권 · 언어(빌드 때 `crates/winres.rs` 가 VERSIONINFO 를 넣는다 — Windows SDK 의 `rc.exe` 필요, 없으면 경고만)
   - 리눅스: `readelf -n libstruct_docparse.so` 의 `struct_docparse` 노트, 또는 `strings libstruct_docparse.so | grep struct_docparse`
 - ABI: `sdp_abi_version()` = 1 — 함수를 빼거나 인자를 바꿀 때만 올린다
-- 추출 결과: `blocks_version` = 9 — 블록 결과가 바뀌는 변경마다 올린다(SimpleRAG 가 재인덱싱 판정에 쓴다). 7 = 본문 밖 글(0.2.0), 8 = docx 목록 스타일(0.5.0), 9 = PDF 줄 안 읽기 순서 · 겹친 공백 정리(0.5.1)
+- 추출 결과: `blocks_version` = 10 — 블록 결과가 바뀌는 변경마다 올린다(SimpleRAG 가 재인덱싱 판정에 쓴다). 7 = 본문 밖 글(0.2.0), 8 = docx 목록 스타일(0.5.0), 9 = PDF 줄 안 읽기 순서 · 겹친 공백 정리(0.5.1), 10 = PDF 구조 개선 — 제목 · 캡션 · 상자 · 점선 표 · 공백(0.6.0 예정)
 - 청크 결과: `chunk_version` = 2 — 청크 결과가 바뀌는 변경마다 올린다(0.3.0~). 청크를 저장하는 쪽은 `blocks_version` 과 함께 본다. 2 = 머리글만 든 청크 없앰(0.5.0)
 - OCR 엔진: `ppocrv6-tiny-det+ko-ppocrv5-mobile-rec/1` — 바뀌면 옛 OCR 캐시를 버린다
 
