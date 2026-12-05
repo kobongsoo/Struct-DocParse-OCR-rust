@@ -115,11 +115,15 @@ pub enum Role {
 // -필드: texts    = (쪽, 줄) → 블록 글(여러 줄을 이은 글)
 // -필드: absorbed = 앞 줄 덩어리에 합쳐져 블록을 따로 내지 않는 줄
 //------------------------------------------------------------------
+// [bong][2026-12-05] -필드: after    = 제목 블록 바로 뒤에 낼 문단 글(조문 줄 `제3조(종류) ① …` 의 본문 쪽)
+// [bong][2026-12-05] -필드: replaced = 역할 없는 줄의 글을 바꿔 낸다(꺾인 조 제목의 나머지 — 빈 글이면 내지 않음)
 #[derive(Debug, Default)]
 pub struct Plan {
     pub roles: HashMap<(i64, usize), Role>,
     pub texts: HashMap<(i64, usize), String>,
     pub absorbed: HashSet<(i64, usize)>,
+    pub after: HashMap<(i64, usize), String>,
+    pub replaced: HashMap<(i64, usize), String>,
 }
 
 //------------------------------------------------------------------
@@ -618,11 +622,27 @@ impl DocStyles {
 // -out: Plan (역할 · 블록 글 · 합쳐진 줄)
 //------------------------------------------------------------------
 pub fn plan(lines: &[LineIn], outline: &[OutlineItem]) -> Plan {
+    plan_with(lines, outline, true)
+}
+
+//------------------------------------------------------------------
+// [bong][2026-12-05] 판정 — 조문 문서 갈래를 쓸지 고를 수 있는 판(pdf.article_headings)
+// -in : articles = true 면 조문 문서(규정 · 지침)를 알아보고 `제N조(제목)` 을 제목으로 떼어 낸다(pdfarticle)
+//------------------------------------------------------------------
+pub fn plan_with(lines: &[LineIn], outline: &[OutlineItem], articles: bool) -> Plan {
     let mut result = Plan::default();
+
+    // 0) [bong][2026-12-05] 조문 문서인지 — 조 번호가 차례로 이어지는 줄 머리가 여럿이면
+    let article_doc = if articles { super::pdfarticle::detect(lines) } else { None };
+    let mut kinds: HashMap<usize, HeadKind> = HashMap::new(); // 덩어리 번호 → 조문 문서 구조 종류(수준 매기기용)
 
     // 1) 문서 스타일 배우기
     let styles = learn_styles(lines);
     debug_all(lines, &styles);
+    let article_style = match &article_doc {
+        Some(art) => article_body_style(lines, art, &styles), // 조문 줄의 모양 — 조문 문서의 본문 모양
+        None => None,
+    };
 
     // 2) 줄 묶기 — 본문 아닌 같은 스타일 줄이 붙어 있으면 한 덩어리
     let units = build_units(lines, &styles);
@@ -636,8 +656,56 @@ pub fn plan(lines: &[LineIn], outline: &[OutlineItem]) -> Plan {
     let outline_plain = outline_plain_lookup(outline); // [bong][2026-12-02] 번호 뗀 책갈피 글(쪽별)
     let mut heads: Vec<(usize, Option<i64>, Option<i64>)> = vec![]; // (덩어리 번호, 사다리 순위, 책갈피 깊이)
     let mut unnumbered: Vec<usize> = vec![];                        // 둘째 판에서 볼 번호 없는 덩어리
+    let mut label_page: Option<i64> = None; // [bong][2026-12-05] 바로 앞 덩어리가 별표 · 별지 표지였으면 그 쪽 번호
     for (unit_no, unit) in units.iter().enumerate() {
         let first = &lines[unit.lines[0]];
+        //==============================================================
+        // 3-0) [bong][2026-12-05] 조문 문서 — 조문 줄은 뒤에서 따로, 편 · 장 · 절 · 관 · 부칙 · 별표 표지 줄은 모양과 상관없이 제목
+        //   => `[별지 제2호 서식]` 은 캡션 꼴(`[ … ]`)이라 캡션 판정보다 먼저 본다
+        if let Some(art) = &article_doc {
+            if art.heads.contains_key(&unit.lines[0]) {
+                continue; // 줄 머리 `제N조(제목)` — 아래 5) 에서 떼어 낸다
+            }
+            // 조문 문서의 `1.` `가.` `①` … 은 호 · 목 · 항(목록) — 본문보다 크거나 굵을 때만 제목 후보.
+            //   조문 줄과 같은 모양이면 본문(서식이 많아 문서 본문 스타일을 잘못 잡은 문서), 책갈피에 있어도 본문
+            let item_rank = ladder_rank(&unit.text);
+            if item_rank.is_some() && item_rank != Some(1) {
+                let distinct = match (&first.style, &article_style) {
+                    (Some(style), Some(body)) => is_distinct(style, &styles) && !styles.same(style, body),
+                    (Some(style), None) => is_distinct(style, &styles),
+                    _ => false,
+                };
+                if !distinct {
+                    continue;
+                }
+            }
+            let is_single = unit.lines.len() == 1;
+            if is_single && !on_toc_page(&ref_counts, first.page) {
+                // 순위는 비워 둔다 — 번호 제목으로 세면 '번호 체계 문서'가 되어 서식 제목(번호 없음)이 막힌다
+                if let Some(part) = super::pdfarticle::part_kind(&unit.text) {
+                    kinds.insert(unit_no, HeadKind::Part(part));
+                    heads.push((unit_no, None, None));
+                    continue;
+                }
+                if super::pdfarticle::is_appendix_label(&unit.text) {
+                    kinds.insert(unit_no, HeadKind::Appendix);
+                    heads.push((unit_no, None, None));
+                    label_page = Some(first.page);
+                    continue;
+                }
+                // 별표 · 별지 표지 바로 다음 줄이 가운데 놓인 짧은 줄이면 그 표 · 서식의 제목(`[별표 1]` → `피복대여기준`)
+                let after_label = label_page == Some(first.page);
+                label_page = None;
+                if after_label && super::pdfarticle::is_title_like(&unit.text) && is_centered(lines, unit) {
+                    heads.push((unit_no, None, None));
+                    continue;
+                }
+            }
+        }
+        if !unit.text.trim().is_empty() {
+            label_page = None; // 표지 바로 다음 글 줄만 본다
+        }
+        //==============================================================
         // 3-1) 캡션 꼴이면 캡션
         if is_caption(&unit.text) {
             set_unit(&mut result, lines, unit, Role::Caption);
@@ -750,6 +818,11 @@ pub fn plan(lines: &[LineIn], outline: &[OutlineItem]) -> Plan {
         if repeats >= MAX_FIRST_WORD {
             continue;
         }
+        // [bong][2026-12-05] 조문 문서의 별표 · 별지(첫 표지 뒤)는 서식 — 가운데 놓인 줄만 서식 · 표 제목(서식 안 큰 글 문장 제외)
+        let in_appendix = article_doc.is_some() && unit.lines[0] > first_label_line(&units, &kinds);
+        if is_head && in_appendix && !is_centered(lines, unit) {
+            continue;
+        }
         if is_head {
             heads.push((unit_no, None, None));
         } else {
@@ -759,11 +832,139 @@ pub fn plan(lines: &[LineIn], outline: &[OutlineItem]) -> Plan {
     heads.sort_by_key(|h| h.0); // 문서 순서로(수준 매기기는 처음 나온 순서를 본다)
 
     // 4) 수준 매기기
-    let levels = assign_levels(lines, &units, &heads, &styles);
+    let mut levels = assign_levels(lines, &units, &heads, &styles);
+
+    // 5) [bong][2026-12-05] 조문 문서 — 구조 단위로 수준을 다시 매기고 줄 머리 조문 제목을 떼어 낸다
+    if let Some(art) = &article_doc {
+        article_levels(&units, &heads, &kinds, art, &mut levels);
+    }
     for ((unit_no, _, _), level) in heads.iter().zip(levels) {
         set_unit(&mut result, lines, &units[*unit_no], Role::Heading(level));
     }
+    if let Some(art) = &article_doc {
+        place_articles(&mut result, lines, art); // 덩어리 기록 뒤에 — 조문 줄이 앞 덩어리에 합쳐졌어도 되살린다
+    }
     result
+}
+
+//------------------------------------------------------------------
+// [bong][2026-12-05] 조문 문서 제목의 구조 종류
+//------------------------------------------------------------------
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HeadKind {
+    Part(super::pdfarticle::Part), // 편 · 장 · 절 · 관
+    Appendix,                      // 부칙 · 별표 · 별지 표지
+}
+
+//------------------------------------------------------------------
+// [bong][2026-12-05] 조문 줄의 모양 — 가장 많이 나온 스타일 열쇠의 줄 모양(조문 문서의 본문)
+// -out: Some(LineStyle) / 조문 줄 모양을 모르면 None
+//------------------------------------------------------------------
+fn article_body_style(lines: &[LineIn], art: &super::pdfarticle::ArticleDoc, styles: &DocStyles) -> Option<LineStyle> {
+    let mut counts: HashMap<StyleKey, (usize, LineStyle)> = HashMap::new();
+    for pos in art.heads.keys() {
+        if let Some(style) = &lines[*pos].style {
+            let entry = counts.entry(styles.key(style)).or_insert((0, style.clone()));
+            entry.0 += 1;
+        }
+    }
+    let mut best: Option<(usize, LineStyle)> = None;
+    for (_, (count, style)) in counts {
+        let better = match &best {
+            Some((best_count, _)) => count > *best_count,
+            None => true,
+        };
+        if better {
+            best = Some((count, style));
+        }
+    }
+    best.map(|(_, style)| style)
+}
+
+// [bong][2026-12-05] 첫 부칙 · 별표 · 별지 표지 줄 위치(없으면 usize::MAX)
+fn first_label_line(units: &[Unit], kinds: &HashMap<usize, HeadKind>) -> usize {
+    let mut first = usize::MAX;
+    for (unit_no, kind) in kinds.iter() {
+        if *kind == HeadKind::Appendix {
+            first = first.min(units[*unit_no].lines[0]);
+        }
+    }
+    first
+}
+
+//------------------------------------------------------------------
+// [bong][2026-12-05] 조문 문서 수준 매기기 — 글자 모양 대신 구조 단위로
+//=> 문서 제목 1 › 편 › 장 › 절 › 관 › 조 (문서에 나온 단위만), 부칙 · 별표 표지 = 장과 같은 단.
+//   그 밖의 제목(번호 없는 큰 줄 · 눈에 띄는 번호 줄)은
+//     - 첫 장 · 조문보다 앞이면 문서 제목(1)
+//     - 부칙 · 별표 표지 뒤면 그 표지 한 단 아래(서식 · 표 제목)
+//     - 그 밖(본문 사이)이면 표지와 같은 단
+// -in : heads = (덩어리, 순위, 깊이) 문서 순서 / kinds = 덩어리 → 구조 종류 / art = 조문 판정
+// -out: levels 를 고쳐 쓴다
+//------------------------------------------------------------------
+fn article_levels(units: &[Unit], heads: &[(usize, Option<i64>, Option<i64>)],
+                  kinds: &HashMap<usize, HeadKind>, art: &super::pdfarticle::ArticleDoc, levels: &mut [i64]) {
+    // 1) 첫 조문 줄 위치(문서 줄 번호) — 문서 제목은 이보다 앞에 있다
+    let first_article = art.heads.keys().min().copied().unwrap_or(usize::MAX);
+    let appendix_level = art.appendix_level();
+    let mut seen_structure = false; // 장 · 절 · 조문 · 표지를 이미 지났는지
+    let mut seen_appendix = false;  // 부칙 · 별표 표지를 이미 지났는지
+
+    // 2) 문서 순서로 보며 수준 정하기
+    for (slot, (unit_no, _, _)) in heads.iter().enumerate() {
+        let line_pos = units[*unit_no].lines[0];
+        if line_pos > first_article {
+            seen_structure = true;
+        }
+        match kinds.get(unit_no) {
+            Some(HeadKind::Part(part)) => {
+                levels[slot] = art.part_level(*part);
+                seen_structure = true;
+            }
+            Some(HeadKind::Appendix) => {
+                levels[slot] = appendix_level;
+                seen_structure = true;
+                seen_appendix = true;
+            }
+            None => {
+                if !seen_structure {
+                    levels[slot] = 1; // 첫 장 · 조문보다 앞 — 문서 제목
+                } else if seen_appendix {
+                    levels[slot] = appendix_level + 1; // 표지 아래 서식 · 표 제목
+                } else {
+                    levels[slot] = appendix_level;
+                }
+            }
+        }
+    }
+}
+
+//------------------------------------------------------------------
+// [bong][2026-12-05] 줄 머리 조문 제목을 Plan 에 넣기 — 제목 블록 + 같은 줄 나머지는 바로 뒤 문단
+// -in : art = 조문 판정(줄 위치 → 조문 제목)
+//------------------------------------------------------------------
+fn place_articles(result: &mut Plan, lines: &[LineIn], art: &super::pdfarticle::ArticleDoc) {
+    let level = art.article_level();
+    for (pos, head) in art.heads.iter() {
+        let line = &lines[*pos];
+        let key = (line.page, line.idx);
+        result.absorbed.remove(&key);
+        result.roles.insert(key, Role::Heading(level));
+        result.texts.insert(key, head.head.clone());
+        if !head.rest.is_empty() {
+            result.after.insert(key, head.rest.clone());
+        }
+        // 조 제목이 꺾여 이어진 다음 줄 — 제목 부분을 뗀 나머지만 문단으로
+        if let Some((next_pos, rest)) = &head.next {
+            let next_line = &lines[*next_pos];
+            result.replaced.insert((next_line.page, next_line.idx), rest.clone());
+        }
+    }
+}
+
+// [bong][2026-12-05] 목차 쪽인지 — 쪽 번호로 끝나는 줄이 TOC_PAGE_MIN 개 이상인 쪽
+fn on_toc_page(ref_counts: &HashMap<i64, usize>, page: i64) -> bool {
+    ref_counts.get(&page).copied().unwrap_or(0) >= TOC_PAGE_MIN
 }
 
 // 첫 낱말(공백 앞) — 칸 이름 거르기용

@@ -39,6 +39,8 @@ pub const BLOCKS_VERSION: i64 = 10;
 //                             Size(0.5.1 까지의 글자 크기 1.12배 규칙) · Off(끔). JSON 값 "style" · "size" · true(= "size") · false
 // -필드: pdf_borderless_tables = [bong][2026-12-02] 선을 긋지 않은 표를 글 배치(세로 빈 띠)로 찾기(기본 true)
 // -필드: pdf_reading_order  = [bong][2026-12-02] 쪽 안 줄을 배치 순서(2단은 왼쪽 단 먼저)로 다시 놓기(기본 true, 제목 판정 style 일 때)
+// -필드: pdf_article_headings = [bong][2026-12-05] 조문 문서(규정 · 지침)면 줄 머리 `제N조(제목)` 을 제목으로 떼고
+//                               `1.` `가.` `①` 은 눈에 띌 때만 제목(기본 true, 제목 판정 style 일 때)
 // -필드: pdf_boxes          = [bong][2026-12-02] PDF 테두리 상자(표가 아닌 1열 틀) 글을 블록 하나로 묶기(기본 true)
 // -필드: extra_text         = 본문 밖 글 읽기(기본 true) — PDF 글상자(숨김 포함) · 서식 칸 값 · docx 메모 · pptx/docx SmartArt
 //                             (본문밖글읽기 설계서). false 면 0.1.x 와 같은 본문
@@ -81,6 +83,7 @@ pub struct Options {
     pub pdf_boxes: bool,
     pub pdf_borderless_tables: bool,
     pub pdf_reading_order: bool,
+    pub pdf_article_headings: bool, // [bong][2026-12-05] 조문 문서 제목 갈래
     pub extra_text: bool,
     pub cso_snf: Option<String>,
     pub pdfium_path: Option<String>,
@@ -132,6 +135,8 @@ impl Default for Options {
             pdf_borderless_tables: true,
             // [bong][2026-12-02] 쪽 안 줄을 배치(XY 자르기)로 다시 놓기 기본 켬 — 2단 · 캡션 · 각주 순서
             pdf_reading_order: true,
+            // [bong][2026-12-05] 조문 문서(규정 · 지침) 제목 갈래 기본 켬
+            pdf_article_headings: true,
             // 사이냅(snf)이 읽는 본문 밖 글을 같이 읽는다 — 두 엔진의 본문을 맞춘다(2026-11-18 사이냅 비교)
             extra_text: true,
             cso_snf: std::env::var("SIMPLERAG_SNF_EXE").ok().filter(|s| !s.is_empty()),

@@ -1572,3 +1572,4 @@ mod box_tests {
         assert!(boxes_from(&narrow, &chars, &[], 595.0, 842.0).is_empty());
     }
 }
+

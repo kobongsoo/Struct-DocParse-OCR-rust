@@ -210,7 +210,8 @@ pub fn extract_keep(path: &str, title: &str, keep: Option<&dyn Fn(usize, usize) 
         // 책갈피는 문서를 통째로 읽을 때만(고른 쪽만 읽는 비슷한 문서 찾기에서는 쓰지 않는다)
         let outline = if keep.is_none() { crate::pdfium::read_outline(path) } else { vec![] };
         let line_inputs = heading_inputs(&pages, &raw_pages, &ocr_from, &edge);
-        super::pdfheading::plan(&line_inputs, &outline)
+        // [bong][2026-12-05] 조문 문서 갈래(pdf.article_headings) — 규정 · 지침의 `제N조(제목)` 을 제목으로
+        super::pdfheading::plan_with(&line_inputs, &outline, crate::config::cfg().pdf_article_headings)
     } else {
         super::pdfheading::Plan::default()
     };
@@ -268,10 +269,21 @@ pub fn extract_keep(path: &str, title: &str, keep: Option<&dyn Fn(usize, usize) 
                 match role {
                     super::pdfheading::Role::Heading(lv) => {
                         doc.blocks.push(Block::new(B::HEADING, text).lv(*lv).pg(Some(no)).src(B::SRC_INFERRED));
+                        // [bong][2026-12-05] 조문 줄 — 제목(`제3조(종류)`) 뒤 같은 줄 본문은 문단으로
+                        if let Some(rest) = style_plan.after.get(&(no, j)) {
+                            doc.blocks.push(Block::new(B::PARAGRAPH, rest.clone()).pg(Some(no)));
+                        }
                     }
                     super::pdfheading::Role::Caption => {
                         doc.blocks.push(Block::new(B::CAPTION, text).pg(Some(no)).src(B::SRC_INFERRED));
                     }
+                }
+                continue;
+            }
+            // [bong][2026-12-05] 꺾인 조 제목의 다음 줄 — 제목 부분을 뗀 나머지만(빈 글이면 내지 않음)
+            if let Some(rest) = style_plan.replaced.get(&(no, j)) {
+                if !rest.is_empty() {
+                    doc.blocks.push(Block::new(B::PARAGRAPH, rest.clone()).pg(Some(no)));
                 }
                 continue;
             }

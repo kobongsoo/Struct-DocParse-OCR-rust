@@ -57,6 +57,9 @@ struct Api {
     obj_count_marks: unsafe extern "C" fn(*mut c_void) -> i32,                                // 객체의 표시(marked content) 수
     obj_get_mark: unsafe extern "C" fn(*mut c_void, c_ulong) -> *mut c_void,                  // 표시 하나
     mark_get_name: unsafe extern "C" fn(*mut c_void, *mut c_void, c_ulong, *mut c_ulong) -> i32, // 표시 이름(UTF-16LE)
+    // [bong][2026-12-05] 보이지 않는 흰 채움 사각형 거르기 — 경로 그리기 방식 · 채움 색
+    path_get_draw_mode: unsafe extern "C" fn(*mut c_void, *mut i32, *mut i32) -> i32,          // (채움 방식 0=없음, 테두리 여부)
+    obj_get_fill_color: unsafe extern "C" fn(*mut c_void, *mut u32, *mut u32, *mut u32, *mut u32) -> i32, // 채움 RGBA
     // OCR(스캔 쪽 판정 · 쪽 그리기) 용
     page_width: unsafe extern "C" fn(Page) -> f32,
     page_height: unsafe extern "C" fn(Page) -> f32,
@@ -183,6 +186,8 @@ fn load() -> Result<Mutex<Api>, String> {
             obj_count_marks: sym!(b"FPDFPageObj_CountMarks\0"),
             obj_get_mark: sym!(b"FPDFPageObj_GetMark\0"),
             mark_get_name: sym!(b"FPDFPageObjMark_GetName\0"),
+            path_get_draw_mode: sym!(b"FPDFPath_GetDrawMode\0"),   // [bong][2026-12-05] 흰 채움 사각형 거르기
+            obj_get_fill_color: sym!(b"FPDFPageObj_GetFillColor\0"),
             font_weight: sym!(b"FPDFText_GetFontWeight\0"),         // [bong][2026-12-02] 제목 판정 v2
             font_info: sym!(b"FPDFText_GetFontInfo\0"),
             bm_get_title: sym!(b"FPDFBookmark_GetTitle\0"),
@@ -607,12 +612,20 @@ unsafe fn page_tables(a: &Api, page: Page, chars: Option<Vec<crate::docmodel::pd
     let mut n = 0usize;
     let mut dots: Vec<(f64, f64, f64)> = vec![]; // [bong][2026-12-02] 점선 조각
     // [bong][2026-12-02] 선이 있는 쪽만 선 기반 표 · 상자를 찾는다 — 선 없는 표(아래)는 선이 없어도 본다
-    let lines_ok = matches!(walk_paths(a, page, false, 0, &mut h, &mut v, &mut dots, &mut n), Ok(true)); // 실패 · 경로 너무 많음(그림 쪽)이면 선은 안 본다
+    let mut hidden: (Vec<(f64, f64, f64)>, Vec<(f64, f64, f64)>) = (vec![], vec![]); // [bong][2026-12-05] 보이지 않는 흰 채움 사각형의 변
+    let lines_ok = matches!(walk_paths(a, page, false, 0, &mut h, &mut v, &mut dots, &mut hidden, &mut n), Ok(true)); // 실패 · 경로 너무 많음(그림 쪽)이면 선은 안 본다
+    // [bong][2026-12-05] 보이는 선만(상자 판정용) — 표 판정은 흰 채움 변까지 모두(0.6.0 과 같게)
+    let visible_h = h.clone();
+    let visible_v = v.clone();
+    let has_hidden = !hidden.0.is_empty();
+    h.extend(hidden.0.iter().copied());
+    v.extend(hidden.1.iter().copied());
     let mut tables: Vec<T::Table> = vec![];
     let mut boxes: Vec<T::TextBox> = vec![];
     if lines_ok {
         // [bong][2026-12-02] 점선 잇기(설계서 6D-1) — 이은 뒤의 선 수로 그림 쪽을 거른다(6D-2)
         let (dot_h, dot_v) = T::join_dots(&dots);
+        let (dot_h_copy, dot_v_copy) = (dot_h.clone(), dot_v.clone()); // [bong][2026-12-05] 상자 판정용 선 묶음에도 넣으려고
         h.extend(dot_h);
         v.extend(dot_v);
         // [bong][2026-12-02] 가로선 표는 세로선이 1개뿐이어도 될 수 있어 세로선 조건은 1개로 낮춘다
@@ -626,7 +639,16 @@ unsafe fn page_tables(a: &Api, page: Page, chars: Option<Vec<crate::docmodel::pd
             // 상자 — 쪽 크기(회전 전 좌표, 글자 · 경로 좌표와 같은 공간)로 쪽 테두리를 거른다
             if want_boxes {
                 let (page_w, page_h) = ((a.page_width)(page) as f64, (a.page_height)(page) as f64);
-                boxes = T::boxes_from(&comps, &chars, &tables, page_w, page_h);
+                if has_hidden {
+                    // 흰 채움 변을 뺀 선 묶음으로 — 점선 이은 선은 보이는 선이라 더한다
+                    let (mut box_h, mut box_v) = (visible_h, visible_v);
+                    box_h.extend(dot_h_copy.iter().copied());
+                    box_v.extend(dot_v_copy.iter().copied());
+                    let box_comps = T::components(&box_h, &box_v);
+                    boxes = T::boxes_from(&box_comps, &chars, &tables, page_w, page_h);
+                } else {
+                    boxes = T::boxes_from(&comps, &chars, &tables, page_w, page_h);
+                }
                 // [bong][2026-12-02] 본문보다 확실히 큰 상자 제목 줄은 상자 밖 보통 줄로(제목 판정에 맡김)
                 if !line_styles.is_empty() {
                     let heights: Vec<Option<f64>> = line_styles.iter().map(|s| s.as_ref().map(|s| s.height as f64)).collect(); // 줄마다 글자 높이
@@ -660,7 +682,7 @@ unsafe fn page_tables(a: &Api, page: Page, chars: Option<Vec<crate::docmodel::pd
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_paths(a: &Api, parent: *mut c_void, is_form: bool, level: usize,
                      h: &mut Vec<(f64, f64, f64)>, v: &mut Vec<(f64, f64, f64)>, dots: &mut Vec<(f64, f64, f64)>,
-                     n: &mut usize) -> Result<bool, ()> {
+                     hidden: &mut (Vec<(f64, f64, f64)>, Vec<(f64, f64, f64)>), n: &mut usize) -> Result<bool, ()> {
     use crate::docmodel::pdftable::{RAW_MAX_PATHS, MIN_SEG, THIN};
     let count = if is_form { (a.form_count_objects)(parent) } else { (a.page_count_objects)(parent) };
     if count < 0 {
@@ -683,6 +705,19 @@ unsafe fn walk_paths(a: &Api, parent: *mut c_void, is_form: bool, level: usize,
             }
             // pypdfium2 는 c_float 를 파이썬 float 로 바꿔 계산한다 — f64 로 넓힌 뒤 계산
             let (l, b, r, t) = (l as f64, b as f64, r as f64, t as f64);
+            // [bong][2026-12-05] 테두리 없이 흰색으로 채우기만 한 경로는 흰 쪽 위에서 보이지 않는다 — 따로 모은다.
+            //   표 판정은 0.6.0 처럼 모두 쓰고(색 칸 사이 흰 띠를 칸 구분선으로 쓰는 표가 있다 — opendataloader-bench holdout teds),
+            //   상자 판정에서만 뺀다(LH 성희롱 · 부정청탁 지침은 본문 줄마다 흰 사각형을 깔아 줄 하나하나가 제목 띠로 잡혔다, LH 정답지 d10)
+            if is_invisible_fill(a, obj) {
+                let (w, ht) = (r - l, t - b);
+                if w >= THIN && ht >= THIN {
+                    hidden.0.push((b, l, r));
+                    hidden.0.push((t, l, r));
+                    hidden.1.push((l, b, t));
+                    hidden.1.push((r, b, t));
+                    continue;
+                }
+            }
             let (w, ht) = (r - l, t - b);
             if ht < THIN && w > MIN_SEG {
                 h.push(((b + t) / 2.0, l, r));
@@ -698,11 +733,40 @@ unsafe fn walk_paths(a: &Api, parent: *mut c_void, is_form: bool, level: usize,
                 dots.push(((l + r) / 2.0, (b + t) / 2.0, w.max(ht)));
             }
         }
-        if kind == PAGEOBJ_FORM && level < FORM_MAX_DEPTH - 1 && !walk_paths(a, obj, true, level + 1, h, v, dots, n)? {
+        if kind == PAGEOBJ_FORM && level < FORM_MAX_DEPTH - 1 && !walk_paths(a, obj, true, level + 1, h, v, dots, hidden, n)? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+//------------------------------------------------------------------
+// [bong][2026-12-05] 보이지 않는 채움 경로인지 — 테두리가 없고 채움이 흰색(또는 투명)
+//=> 흰 쪽 위의 흰 사각형은 눈에 보이는 선이 아니다(글 뒤 배경 · 지우개 틀). 테두리를 긋거나 색을 채운 것은 그대로 선.
+// -in : obj = 경로 객체
+// -out: true = 선으로 쓰지 않음 / 모르면(pdfium 실패) false
+//------------------------------------------------------------------
+const WHITE_MIN: u32 = 250;   // RGB 각각 이 이상이면 흰색
+unsafe fn is_invisible_fill(a: &Api, obj: *mut c_void) -> bool {
+    // 1) 그리기 방식 — 테두리를 그으면 보인다
+    let (mut fill_mode, mut stroke) = (0i32, 0i32);
+    if (a.path_get_draw_mode)(obj, &mut fill_mode, &mut stroke) == 0 {
+        return false;
+    }
+    if stroke != 0 {
+        return false;
+    }
+    if fill_mode == 0 {
+        return true; // 테두리도 채움도 없음 — 자르기 경로 등(보이지 않음)
+    }
+    // 2) 채움 색 — 흰색이거나 완전 투명이면 보이지 않음
+    let (mut r, mut g, mut b, mut alpha) = (0u32, 0u32, 0u32, 0u32);
+    if (a.obj_get_fill_color)(obj, &mut r, &mut g, &mut b, &mut alpha) == 0 {
+        return false;
+    }
+    let is_white = r >= WHITE_MIN && g >= WHITE_MIN && b >= WHITE_MIN;
+    let is_clear = alpha == 0;
+    is_white || is_clear
 }
 
 //------------------------------------------------------------------

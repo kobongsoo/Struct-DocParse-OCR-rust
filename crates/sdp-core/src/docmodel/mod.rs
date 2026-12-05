@@ -14,6 +14,7 @@ pub mod markdown;
 pub mod hwpx;
 pub mod ooxml;
 pub mod pdf;
+pub mod pdfarticle; // [bong][2026-12-05] 조문 문서 제목 판정
 pub mod pdfheading;
 pub mod pdflayout;
 pub mod pdforder;

@@ -73,6 +73,7 @@ pub fn options_from_json(j: &Value) -> Result<config::Options, (i32, String)> {
                         "boxes" => o.pdf_boxes = boolv(v2, "pdf.boxes")?,                  // [bong][2026-12-02] 상자 묶기
                         "borderless_tables" => o.pdf_borderless_tables = boolv(v2, "pdf.borderless_tables")?, // [bong][2026-12-02] 선 없는 표
                         "reading_order" => o.pdf_reading_order = boolv(v2, "pdf.reading_order")?,        // [bong][2026-12-02] 배치 순서
+                        "article_headings" => o.pdf_article_headings = boolv(v2, "pdf.article_headings")?, // [bong][2026-12-05] 조문 문서 제목
                         _ => return Err((EINVAL, format!("모르는 옵션: pdf.{}", k2))),
                     }
                 }
@@ -370,6 +371,7 @@ pub fn set_option(key: &str, value: &Value) -> Result<(), (i32, String)> {
                 o.pdf_boxes = n.pdf_boxes;
                 o.pdf_borderless_tables = n.pdf_borderless_tables;
                 o.pdf_reading_order = n.pdf_reading_order;
+                o.pdf_article_headings = n.pdf_article_headings; // [bong][2026-12-05]
                 // 한쪽만 바꾸면 다른 쪽은 기본값이 아니라 지금 값을 유지해야 한다
                 if name != "tables" {
                     o.pdf_tables = cfg().pdf_tables;
@@ -385,6 +387,10 @@ pub fn set_option(key: &str, value: &Value) -> Result<(), (i32, String)> {
                 }
                 if name != "reading_order" {
                     o.pdf_reading_order = cfg().pdf_reading_order;
+                }
+                // [bong][2026-12-05] 조문 문서 제목 갈래
+                if name != "article_headings" {
+                    o.pdf_article_headings = cfg().pdf_article_headings;
                 }
             } else {
                 match name {
