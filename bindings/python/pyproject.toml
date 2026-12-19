@@ -1,0 +1,22 @@
+#------------------------------------------------------------------
+# struct_docparse 파이썬 패키지 — 라이브러리 파일(.dylib · .so · .dll)은 들어 있지 않다(경로로 준다)
+# - 설치: pip install bindings/python          - 시험: python -m pytest bindings/python/tests
+# - 이 판 번호는 파이썬 껍데기의 판이다. 라이브러리의 판(sdp_version)과 따로 간다
+#------------------------------------------------------------------
+[project]
+name = "struct-docparse"
+version = "0.1.0"
+description = "struct_docparse 문서 파서의 파이썬 연결 (표준 라이브러리만 씀)"
+requires-python = ">=3.11"
+dependencies = []
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["struct_docparse", "struct_docparse_safe", "struct_docparse_worker"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
