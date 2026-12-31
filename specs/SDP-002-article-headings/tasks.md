@@ -39,7 +39,7 @@
 
 - [ ] T016 holdout 한 번 재기, PDF 정답지 회귀, 시간(SC-002 · SC-006 · SC-007) — tests/gold/article/ → **남음**: 대신 만든 DOCX 의 holdout 과 시간은 쟀음. PDF 정답지로 다시 채점하지 않고, 쪽 번호 말고는 결과가 같은 것으로 확인함
 - [x] T017 판 번호 올리기 — crates/sdp-core/src/config.rs
-- [ ] T018 세 운영체제 시험 — scripts/release.sh → **남음**: 리눅스는 CentOS 7 에서 단위 시험 173개 통과, 문서 432개 결과가 macOS 와 같음. 윈도우는 빌드하고 Wine 에서 `sdp.exe version` 만 확인, 문서 읽기 시험은 안 함
+- [ ] T018 세 운영체제 시험 — scripts/release.sh → **남음**: 리눅스는 CentOS 7 에서 단위 시험 173개 통과, 문서 432개 결과가 macOS 와 같음. 윈도우는 처음 만든 DLL 이 여는 순간 멈춰 Rust 1.100.1 로 다시 빌드했다. Wine 에서 예시 문서 18개가 macOS 와 같고, 실제 윈도우(Server 2022, GitHub Actions)에서는 UNI-INDEX 시험을 통해 확인했다. 윈도우 단위 시험은 안 함
 - [x] T019 평가보고서 · 사용설명서, README, 위키 카드 고치기 — specs/SDP-002-article-headings/ · README.md
 
 ## 의존 관계

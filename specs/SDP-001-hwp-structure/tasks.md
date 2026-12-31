@@ -52,7 +52,7 @@ SDP-002 의 Phase 1 ~ 3 이 끝나야 시작한다.
 - [x] T023 깨뜨린 HWP 100개로 멈춤 0건 확인(SC-006) — tools/hwp_check.py
 - [x] T024 `BLOCKS_VERSION` 12, 다른 형식 결과 같음 확인(SC-005) — crates/sdp-core/src/config.rs
 - [ ] T025 holdout 정답지 한 번 재기, 시간 중앙값 · p90 · 합계(SC-002 · SC-007) — tests/gold/hwp/ → **남음**: 시간은 쟀음. 정답지는 T003 이 없어 재지 못함
-- [ ] T026 세 운영체제에서 단위 시험과 시험 문서 비교 — scripts/release.sh → **남음**: 리눅스는 CentOS 7 에서 단위 시험 173개 통과, 문서 432개 결과가 macOS 와 같음. 윈도우는 빌드하고 Wine 에서 `sdp.exe version` 만 확인, 문서 읽기 시험은 안 함
+- [ ] T026 세 운영체제에서 단위 시험과 시험 문서 비교 — scripts/release.sh → **남음**: 리눅스는 CentOS 7 에서 단위 시험 173개 통과, 문서 432개 결과가 macOS 와 같음. 윈도우는 처음 만든 DLL 이 여는 순간 멈춰 Rust 1.100.1 로 다시 빌드했다. Wine 에서 예시 문서 18개가 macOS 와 같고, 실제 윈도우(Server 2022, GitHub Actions)에서는 UNI-INDEX 시험을 통해 확인했다. 윈도우 단위 시험은 안 함
 - [x] T027 평가보고서 · 사용설명서, README 형식 표, 위키 카드 고치기 — specs/SDP-001-hwp-structure/ · README.md
 
 ## 의존 관계

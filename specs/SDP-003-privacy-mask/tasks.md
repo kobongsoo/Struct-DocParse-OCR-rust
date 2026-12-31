@@ -10,7 +10,7 @@
 
 - [x] T001 0.7.0(또는 바로 앞 판) 기준 결과 저장 — work/sdp003_base (git 밖)
 - [ ] T002 MoAI-pii 라이선스를 정하고 표기 — MoAI-pii 저장소 · third_party/README.md → **남음**: 표기는 했음(third_party/README.md). 라이선스는 사용자가 정해야 함
-- [ ] T003 `moaipii` 의존성을 커밋 고정으로 넣고 세 운영체제 · 인터넷 없는 빌드 확인 — crates/sdp-core/Cargo.toml → **남음**: 커밋 고정, 세 운영체제 빌드, 소스를 미리 받아 둔(cargo vendor) 오프라인 빌드는 됨. 리눅스는 CentOS 7 에서 단위 시험 173개 통과, 문서 432개 결과가 macOS 와 같음. 윈도우는 빌드하고 Wine 에서 `sdp.exe version` 만 확인, 문서 읽기 시험은 안 함
+- [ ] T003 `moaipii` 의존성을 커밋 고정으로 넣고 세 운영체제 · 인터넷 없는 빌드 확인 — crates/sdp-core/Cargo.toml → **남음**: 커밋 고정, 세 운영체제 빌드, 소스를 미리 받아 둔(cargo vendor) 오프라인 빌드는 됨. 리눅스는 CentOS 7 에서 단위 시험 173개 통과, 문서 432개 결과가 macOS 와 같음. 윈도우는 처음 만든 DLL 이 여는 순간 멈춰 Rust 1.100.1 로 다시 빌드했다. Wine 에서 예시 문서 18개가 macOS 와 같고, 실제 윈도우(Server 2022, GitHub Actions)에서는 UNI-INDEX 시험을 통해 확인했다. 윈도우 단위 시험은 안 함
 - [x] T004 [P] 지어낸 정답지: 번호 200개 · 실명 문장과 결재란 · 대표번호 · 조문 번호와 날짜, dev / holdout — tests/gold/privacy/
 
 ## Phase 2: Foundational
