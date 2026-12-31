@@ -83,11 +83,28 @@ struct_docparse-<버전>-{windows-x64|linux-x64|macos-arm64}/   ← [bong][2026-
 | `pdf.borderless_tables` (0.6.0~) | true | 선을 긋지 않은 표를 글 배치(세로 빈 띠)로 찾기 ([bong][2026-12-02]) |
 | `pdf.boxes` (0.6.0~) | true | PDF 테두리 상자(표가 아닌 1열 틀 — 단계 상자 · 글 상자)를 문단 블록 하나로 묶기(줄 사이 `\n`). 한 줄짜리 넓은 제목 띠는 `caption` ([bong][2026-12-02]) |
 | `pdf.infer_headings` | "style" (0.6.0~ — 0.5.1 까지 false) | PDF 제목 판정. `"style"` = 글자 모양 + 번호 사다리 점수제 · 그림/표 제목은 `caption`, `"size"`(또는 `true`) = 옛 글자 크기 규칙, `false` = 끔 ([bong][2026-12-02]) |
+| `hwp.structure` (0.8.0) | true | HWP 의 표 · 머리말 · 각주 · 개요를 블록으로 읽기. 끄면 0.7.0 처럼 평문(`legacy`) ([bong][2026-12-31] SDP-001) |
+| `article_headings` (0.8.0) | true | HWP · HWPX · DOC · DOCX 조문 문서의 `제N조(제목)` 을 `heading` 으로 떼기 ([bong][2026-12-31] SDP-002) |
 | `log.level` | warn | warn · info · off |
 | `extra_text` (0.2.0~) | true | 본문 밖 글(PDF 글상자 · 서식 칸 · docx 메모 · SmartArt) 읽기 |
 | `chunk.*` (0.3.0~) | 아래 "청크로 받기" | 청킹 기본값. 여기 적어도 켜지지 않는다(켜는 것은 호출마다) |
 
 - 실제 JSON에는 주석을 넣으면 안 된다. **모르는 키는 `-1`로 거절**하므로, 새 옵션을 이전 버전 라이브러리에 넘기면 열기가 실패한다.
+
+### 개인정보 가리기 — 호출마다 (0.8.0)
+
+[bong][2026-12-31] SDP-003. `sdp_parse` 의 호출 옵션에만 있고 기본은 꺼짐이다. 열 때 주는 옵션이 아니다.
+
+| 언어 | 켜기 |
+|---|---|
+| C | `sdp_parse(h, path, "{\"privacy\":true}", &out)` |
+| Python | `p.parse(path, privacy=True)` |
+| Java | `sdp.parse(path, "{\"privacy\":true}")` |
+| PHP | `$sdp->parse($path, ['privacy' => true])` |
+| Rust | `sdp.parse(path, Some(r#"{"privacy":true}"#))` |
+
+고르기: `{"privacy":{"types":["PHONE","EMAIL","NAME"],"keep_phones":["02-1234-5000"]}}`. 결과에 `privacy`(규칙 판 · 종류별 건수)가 붙는다. 검사하지 못하면 원문을 주지 않고 `-3` 을 돌려준다.
+자세한 것은 `specs/SDP-003-privacy-mask/개인정보가리기_사용설명서_20261231.md`.
 
 ### OCR 켜기·끄기 (세 단계)
 
@@ -114,7 +131,7 @@ struct_docparse-<버전>-{windows-x64|linux-x64|macos-arm64}/   ← [bong][2026-
 
 - **블록 type:** heading(level 1~9) · paragraph · list_item · table(rows · header_rows) · caption · code · header · footer · page_number · toc · note
 - **source:** 없음 = 파서가 읽은 글, `ocr`, `inferred`(글자 크기로 짐작한 제목), `extra`(본문 밖 글)
-- **legacy 형식**(hwp · ppt · xls · txt · csv 등)은 `blocks`가 빈 배열이고 `raw_text`에 평문이 온다. 실패가 아니다.
+- **legacy 형식**(ppt · xls · txt · csv 등)은 `blocks`가 빈 배열이고 `raw_text`에 평문이 온다. 실패가 아니다. hwp 는 0.7.0 까지 여기에 들었고 0.8.0 부터 `format: "hwp"` 블록으로 온다(HWP 3.x · 배포용 · 읽기 실패는 그대로 평문).
 - `blocks_version`이 바뀌면 결과 모양이 달라진 것이다(저장한 결과를 다시 만들지 판단할 때 쓴다).
 
 ### 청크로 받기 — 블록 단위 청킹 (0.3.0~)

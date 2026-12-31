@@ -163,6 +163,7 @@ impl StructDocParse {
     // -in: path      = 파일 경로
     // -in: call_opts = 호출 옵션 JSON(예: r#"{"ocr":{"enabled":false}}"#), None 이면 없음
     //                  0.3.0~ r#"{"chunk":true}"# 면 결과에 chunk_version · chunking · chunks 도
+    //                  [bong][2026-12-31] SDP-003 r#"{"privacy":true}"# 면 개인정보를 가린 결과(privacy 요약도)
     //
     // -out: Ok(Value) / Err(SdpError)
     //------------------------------------------------------------------

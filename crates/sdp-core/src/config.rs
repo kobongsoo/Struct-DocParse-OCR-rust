@@ -18,7 +18,9 @@ use std::sync::{Arc, RwLock};
 //      쪽 안 읽기 순서 · 공백 접기. PDF 블록의 종류(제목 · 캡션 늘어남) · 순서 · 글(상자 묶음 · 공백)이 바뀐다
 // 11 (0.7.0) = [bong][2026-12-05] PDF 조문 문서(규정 · 지침 · 학칙) 갈래 — 줄 머리 `제N조(제목)` 을 제목으로 떼고
 //      본문은 문단으로, `1.` `가.` `①` 은 목록으로 내림 · 흰 채움 사각형을 상자 선에서 뺌. 규정류 PDF 블록이 바뀐다
-pub const BLOCKS_VERSION: i64 = 11;
+// 12 (0.8.0) = [bong][2026-12-31] SDP-001 HWP 를 평문이 아니라 블록(표 · 머리말 · 개요)으로 · SDP-002 HWP · HWPX · DOC · DOCX 의
+//      `제N조(제목)` 을 제목으로 나눔 · 출력 도장에 밀린 PDF 쪽 번호를 page_number 로. HWP 전부와 조문 문서의 블록이 바뀐다
+pub const BLOCKS_VERSION: i64 = 12;
 
 //------------------------------------------------------------------
 // 옵션 한 벌
@@ -44,6 +46,10 @@ pub const BLOCKS_VERSION: i64 = 11;
 // -필드: pdf_article_headings = [bong][2026-12-05] 조문 문서(규정 · 지침)면 줄 머리 `제N조(제목)` 을 제목으로 떼고
 //                               `1.` `가.` `①` 은 눈에 띌 때만 제목(기본 true, 제목 판정 style 일 때)
 // -필드: pdf_boxes          = [bong][2026-12-02] PDF 테두리 상자(표가 아닌 1열 틀) 글을 블록 하나로 묶기(기본 true)
+// -필드: hwp_structure      = [bong][2026-12-31] SDP-001 HWP5(.hwp)를 블록(표 · 머리말 · 각주 · 개요)으로 읽기(기본 true).
+//                             false 면 0.7.0 처럼 평문(format = "legacy")
+// -필드: article_headings   = [bong][2026-12-31] SDP-002 HWP · HWPX · DOC · DOCX 조문 문서의 `제N조(제목)` 을 제목으로 떼기(기본 true).
+//                             PDF 는 위 pdf_article_headings 를 쓴다
 // -필드: extra_text         = 본문 밖 글 읽기(기본 true) — PDF 글상자(숨김 포함) · 서식 칸 값 · docx 메모 · pptx/docx SmartArt
 //                             (본문밖글읽기 설계서). false 면 0.1.x 와 같은 본문
 // -필드: cso_snf            = 문서 보안(DRM) 풀기 도구 경로(없으면 SIMPLERAG_SNF_EXE 환경변수)
@@ -86,6 +92,8 @@ pub struct Options {
     pub pdf_borderless_tables: bool,
     pub pdf_reading_order: bool,
     pub pdf_article_headings: bool, // [bong][2026-12-05] 조문 문서 제목 갈래
+    pub hwp_structure: bool,    // [bong][2026-12-31] SDP-001 HWP 구조 읽기
+    pub article_headings: bool, // [bong][2026-12-31] SDP-002 PDF 밖 형식의 조문 제목
     pub extra_text: bool,
     pub cso_snf: Option<String>,
     pub pdfium_path: Option<String>,
@@ -139,6 +147,10 @@ impl Default for Options {
             pdf_reading_order: true,
             // [bong][2026-12-05] 조문 문서(규정 · 지침) 제목 갈래 기본 켬
             pdf_article_headings: true,
+            // [bong][2026-12-31] SDP-001 HWP 구조 읽기 기본 켬 — 끄면 0.7.0 과 같은 평문
+            hwp_structure: true,
+            // [bong][2026-12-31] SDP-002 PDF 밖 형식의 조문 제목 기본 켬
+            article_headings: true,
             // 사이냅(snf)이 읽는 본문 밖 글을 같이 읽는다 — 두 엔진의 본문을 맞춘다(2026-11-18 사이냅 비교)
             extra_text: true,
             cso_snf: std::env::var("SIMPLERAG_SNF_EXE").ok().filter(|s| !s.is_empty()),

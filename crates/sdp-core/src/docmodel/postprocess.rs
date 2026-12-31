@@ -4,6 +4,7 @@
 //    2) 표 정리 — 한 칸짜리 표(글상자)는 문단으로, 나머지는 셀을 한 줄로 다듬어 렌더링
 //    3) 목차 표시 — 점선 리더 + 쪽번호 줄이 이어지면 toc(청크 제외)
 //    3-1) [bong][2026-12-02] PDF 공백 접기 — 글 블록 줄마다 앞뒤 공백 떼기 · 2칸↑ 공백을 1칸으로(목차 꼴 줄 제외)
+//    3-2) [bong][2026-12-31] 조문 문서(HWP · HWPX · DOC · DOCX)의 `제N조(제목)` 나누기 — SDP-002 article.rs
 //    4) 제목 폴백 — 파일 제목이 너무 적으면 정규식(structure)으로 추측
 //    5) 무손실 검사 — 제외된 글자가 지나치게 많으면 평문 폴백
 //------------------------------------------------------------------
@@ -42,7 +43,12 @@ pub fn finalize(doc: &mut Document) {
         || (b.kind == B::TABLE && b.rows.as_ref().map(|r| !r.is_empty()).unwrap_or(false)));
     mark_toc(doc);
     squeeze_pdf_spaces(doc); // [bong][2026-12-02] 목차 판정(\s{6,} 쪽번호) 뒤에 접어야 목차가 그대로 잡힌다
-    heading_fallback(doc);
+    // [bong][2026-12-31] SDP-002 조문 문서면 `제N조(제목)` 을 제목으로 나눈다 — 나눴으면 정규식 폴백은 돌지 않는다
+    // => 폴백은 파일 제목이 3개 이상이면 돌지 않고, 돌아도 줄 전체가 조 제목일 때만 잡아 한 줄 조문을 놓친다
+    let is_article_doc = super::article::split_articles(doc);
+    if !is_article_doc {
+        heading_fallback(doc);
+    }
     lossless_check(doc);
 }
 

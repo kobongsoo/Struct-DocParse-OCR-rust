@@ -105,6 +105,8 @@ C;
     // -in: $path     = 파일 경로(UTF-8)
     // -in: $callOpts = 호출 옵션 배열(예: ['ocr' => ['enabled' => false]])
     //                   0.3.0~ ['chunk' => true] 면 결과에 chunk_version · chunking · chunks 도
+    //                   [bong][2026-12-31] SDP-003 ['privacy' => true] 면 개인정보를 가린 결과(privacy 요약도)
+    //                   고르기: ['privacy' => ['types' => ['PHONE'], 'keep_phones' => ['02-1234-5000']]]
     //
     // -out: 결과 배열(format · title · pages · warnings · raw_text · ocr · blocks)
     // -out: error = 실패면 StructDocParseException(getCode() 로 종류 구분)

@@ -125,7 +125,7 @@ impl Block {
 
 //------------------------------------------------------------------
 // 문서 하나
-// -필드: format   = docx | pptx | xlsx | hwpx | html | md | ipynb | doc | pdf | legacy
+// -필드: format   = docx | pptx | xlsx | hwp | hwpx | html | md | ipynb | doc | pdf | legacy
 // -필드: title    = 문서 제목(파일명에서 확장자 뗀 것)
 // -필드: blocks   = 블록 목록(읽기 순서)
 // -필드: raw_text = 폴백 경로의 평문(블록 경로면 None)

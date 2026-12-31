@@ -121,6 +121,7 @@ public final class StructDocParse implements AutoCloseable {
      * 문서 파싱
      * -in: path = 파일 경로 / callOptsJson = 호출 옵션 JSON(예: {"ocr":{"enabled":false}}), null 가능
      *       0.3.0~ {"chunk":true} 면 결과에 chunk_version · chunking · chunks 도
+     *       [bong][2026-12-31] SDP-003 {"privacy":true} 면 개인정보를 가린 결과(privacy 요약도)
      * -out: 결과 Map(format · title · pages · warnings · raw_text · ocr · blocks)
      * -out: error = 실패면 SdpException(code 로 종류 구분)
      */

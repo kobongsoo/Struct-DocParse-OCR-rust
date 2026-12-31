@@ -12,6 +12,7 @@
 | `onnxruntime/linux-x64/libonnxruntime.so` · `libonnxruntime_providers_shared.so` | 〃 (리눅스) | ONNX Runtime **1.22.0** — [공식 릴리스](https://github.com/microsoft/onnxruntime/releases/tag/v1.22.0) `onnxruntime-linux-x64-1.22.0.tgz` 의 `lib/libonnxruntime.so.1.22.0` 을 이 이름으로 | MIT (`onnxruntime/linux-x64/LICENSE` · `ThirdPartyNotices.txt`) |
 | `onnxruntime/macos-arm64/libonnxruntime.dylib` | 〃 (macOS Apple Silicon) — [bong][2026-11-30] 추가 | ONNX Runtime **1.29.0** (Windows 와 같은 판) — PyPI `onnxruntime-1.29.0-cp312-cp312-macosx_14_0_arm64.whl` (휠 SHA-256 `3a3814c041251d6a77fdf513fb282056538ee826d2f1178a0df3c549d3fff6ba` 대조)의 `onnxruntime/capi/libonnxruntime.1.29.0.dylib` 를 이 이름으로. macOS 14 이상, 시스템 프레임워크 말고 의존 없음 | MIT (`onnxruntime/macos-arm64/LICENSE` · `ThirdPartyNotices.txt`) |
 | `java/jna-5.14.0.jar` | 자바 예제 · 바인딩(JNA) | Maven Central `net.java.dev.jna:jna:5.14.0` (SHA-1 `67bf3eaea4f0718cb376a181a629e5f88fa1c9dd` 대조) | Apache-2.0 / LGPL-2.1 |
+| (소스 의존성) `moaipii` | 개인정보 번호 찾기 — [bong][2026-12-31] SDP-003. 파일을 여기에 두지 않고 Cargo 가 받아 라이브러리 안에 넣는다 | [kobongsoo/MoAI-pii](https://github.com/kobongsoo/MoAI-pii) 커밋 `4a7e9f87d011a709b1e35f288569414cd79a3f16` (0.1.0) | **라이선스 파일 없음 — 배포 전에 정해야 함** |
 
 - onnxruntime 은 **1.22 이상**이면 된다(ort 2.0.0-rc.10 은 1.22 미만만 거절하고 더 새것은 경고만 낸다).
   리눅스 1.22.0 은 glibc 2.27 이상이 필요하다 — CentOS 7 에서는 OCR 이 안 된다.

@@ -235,11 +235,32 @@ fn pdf_text(path: &str) -> Result<String, String> {
 }
 
 // OLE 스트림 하나 통째로 읽기
-fn ole_stream(f: &mut cfb::CompoundFile<std::fs::File>, name: &str) -> Option<Vec<u8>> {
+// [bong][2026-12-31] SDP-001 docmodel::hwp 도 함께 쓴다
+pub(crate) fn ole_stream(f: &mut cfb::CompoundFile<std::fs::File>, name: &str) -> Option<Vec<u8>> {
     let mut s = f.open_stream(name).ok()?;
     let mut b = vec![];
     s.read_to_end(&mut b).ok()?;
     Some(b)
+}
+
+//------------------------------------------------------------------
+// [bong][2026-12-31] SDP-001 HWP5 본문 구역 이름들 — hwp5_text 와 docmodel::hwp 가 함께 쓰게 뗌(로직은 그대로)
+// -in : f = 열린 OLE 파일
+// -out: ["Section0", "Section1", …] (번호 순서, 없으면 빈 목록)
+//------------------------------------------------------------------
+pub(crate) fn hwp5_section_names(f: &mut cfb::CompoundFile<std::fs::File>) -> Vec<String> {
+    let mut secs: Vec<(i64, String)> = vec![];
+    if let Ok(entries) = f.read_storage("/BodyText") {
+        for e in entries {
+            let name = e.name().to_string();
+            if name.starts_with("Section") {
+                let digits: String = name.chars().filter(|c| c.is_ascii_digit()).collect();
+                secs.push((digits.parse().unwrap_or(0), name));
+            }
+        }
+    }
+    secs.sort();
+    secs.into_iter().map(|(_, name)| name).collect()
 }
 
 //------------------------------------------------------------------
@@ -254,19 +275,9 @@ fn hwp5_text(path: &str) -> Result<String, String> {
     if flags & 2 != 0 {
         return Err("HWP5 암호화 문서".into());
     }
-    let mut secs: Vec<(i64, String)> = vec![];
-    if let Ok(entries) = f.read_storage("/BodyText") {
-        for e in entries {
-            let name = e.name().to_string();
-            if name.starts_with("Section") {
-                let digits: String = name.chars().filter(|c| c.is_ascii_digit()).collect();
-                secs.push((digits.parse().unwrap_or(0), name));
-            }
-        }
-    }
-    secs.sort();
+    let secs = hwp5_section_names(&mut f);
     let mut parts = vec![];
-    for (_, name) in secs {
+    for name in secs {
         let mut data = match ole_stream(&mut f, &format!("/BodyText/{}", name)) {
             Some(d) => d,
             None => continue,
@@ -304,7 +315,7 @@ fn hwp5_text(path: &str) -> Result<String, String> {
 }
 
 // PARA_TEXT 의 UTF-16 글자 — 0·10·13 은 짧은 컨트롤, 그 밖의 32 미만은 16바이트 확장 컨트롤
-fn decode_para_text(p: &[u8]) -> String {
+pub(crate) fn decode_para_text(p: &[u8]) -> String {
     let mut units: Vec<u16> = vec![];
     let mut out = String::new();
     let mut i = 0;

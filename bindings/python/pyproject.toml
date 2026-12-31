@@ -5,7 +5,7 @@
 #------------------------------------------------------------------
 [project]
 name = "struct-docparse"
-version = "0.1.0"
+version = "0.2.0"
 description = "struct_docparse 문서 파서의 파이썬 연결 (표준 라이브러리만 씀)"
 requires-python = ">=3.11"
 dependencies = []

@@ -788,7 +788,60 @@ pub(crate) fn edge_kinds(pages: &[Vec<String>]) -> HashMap<(i64, usize), &'stati
             }
         }
     }
+    // [bong][2026-12-31] SDP-002 두 줄 안에 들지 못한 쪽 번호 — 숫자가 쪽을 따라 이어질 때만
+    for spot in running_page_numbers(pages) {
+        out.insert(spot, B::PAGE_NUMBER);
+    }
     out
+}
+
+//------------------------------------------------------------------
+// [bong][2026-12-31] SDP-002 쪽을 따라 하나씩 느는 쪽 번호 줄 찾기
+//=> 출력 도장(`20240624 17:04:06 … www.korail.com`) 같은 줄이 가장자리에 끼면 `- 12 -` 가 셋째 줄로 밀려
+//   edge_kinds 의 두 줄 안에 들지 못한다. 줄 수만 늘리면 본문의 숫자 줄을 지울 수 있으므로,
+//   가장자리 네 줄 안의 쪽 번호 꼴 가운데 "숫자 − 쪽"이 문서 전체에서 같은 것만 고른다.
+//    1) 쪽마다 맨 위 · 아래 네 줄에서 쪽 번호 꼴 줄의 숫자를 모은다
+//    2) (숫자 − 쪽) 이 같은 쪽이 가장 많은 값을 고른다
+//    3) 그 값의 쪽이 3쪽 이상이고 문서 쪽의 절반 이상일 때만 쪽 번호로 본다
+// -in : pages = 쪽마다 줄 글
+// -out: (쪽 번호(1부터), 줄 번호) 목록
+//------------------------------------------------------------------
+fn running_page_numbers(pages: &[Vec<String>]) -> Vec<(i64, usize)> {
+    const WIDE_LINES: usize = 4;          // 가장자리에서 볼 줄 수
+    const MIN_SHARE: f64 = 0.5;           // 이어진 쪽이 문서 쪽의 이 비율 이상
+    let mut by_offset: BTreeMap<i64, Vec<(i64, usize)>> = BTreeMap::new();
+    for (page_index, lines) in pages.iter().enumerate() {
+        let page_no = page_index as i64 + 1;
+        let filled: Vec<usize> = (0..lines.len()).filter(|&j| !pyutil::strip(&lines[j]).is_empty()).collect();
+        let bottom_from = filled.len().saturating_sub(WIDE_LINES);
+        for (order, &line_no) in filled.iter().enumerate() {
+            let is_near_edge = order < WIDE_LINES || order >= bottom_from;
+            let text = pyutil::strip(&lines[line_no]);
+            if !is_near_edge || !PAGE_NO.is_match(text) {
+                continue;
+            }
+            // 첫 숫자가 지금 쪽(`3 / 30` 이면 3)
+            let number = DIGITS.find(text).and_then(|m| m.as_str().parse::<i64>().ok());
+            if let Some(number) = number {
+                by_offset.entry(number - page_no).or_default().push((page_no, line_no));
+            }
+        }
+    }
+    // 가장 많은 쪽에서 이어진 차이
+    let mut best: Vec<(i64, usize)> = vec![];
+    let mut best_pages = 0usize;
+    for spots in by_offset.into_values() {
+        let seen: std::collections::HashSet<i64> = spots.iter().map(|s| s.0).collect();
+        if seen.len() > best_pages {
+            best_pages = seen.len();
+            best = spots;
+        }
+    }
+    let is_enough = best_pages >= MIN_REPEAT_PAGES && best_pages as f64 >= pages.len() as f64 * MIN_SHARE;
+    if !is_enough {
+        return vec![];
+    }
+    best
 }
 
 #[cfg(test)]
@@ -804,6 +857,27 @@ mod tests {
             ExtraText { kind: ExtraKind::FreeText, text: "숨김".into(), hidden: true, rect: [0.0, 0.0, 10.0, 10.0] },
         ];
         p
+    }
+
+    // [bong][2026-12-31] SDP-002 출력 도장에 밀린 쪽 번호는 지우고, 이어지지 않는 본문 숫자는 남긴다
+    #[test]
+    fn running_page_numbers_need_a_sequence() {
+        let page = |lines: &[&str]| -> Vec<String> { lines.iter().map(|l| l.to_string()).collect() };
+        // 셋째 줄에 밀린 `- N -` 다섯 쪽
+        let pages: Vec<Vec<String>> = (1..=5).map(|n| {
+            page(&["정보공개 규정", "20240624 www.example.com", &format!("- {} -", n), "본문 하나", "7", "본문 둘", "본문 셋", "본문 넷", "본문 다섯"])
+        }).collect();
+        let found = running_page_numbers(&pages);
+        assert_eq!(found, vec![(1, 2), (2, 2), (3, 2), (4, 2), (5, 2)]);
+        let edge = edge_kinds(&pages);
+        assert_eq!(edge.get(&(3, 2)), Some(&B::PAGE_NUMBER));
+        assert_eq!(edge.get(&(3, 4)), None); // 쪽마다 같은 숫자 7 = 본문
+        // 숫자가 들쭉날쭉한 줄(연도 · 수량)은 쪽 번호가 아니다
+        let tables: Vec<Vec<String>> = [2021, 15, 2023, 8].iter().map(|n| page(&["가", "나", &n.to_string(), "다", "라", "마", "바"])).collect();
+        assert!(running_page_numbers(&tables).is_empty());
+        // 여섯 쪽 가운데 두 쪽만 맞으면 우연
+        let few: Vec<Vec<String>> = (1..=6).map(|n| page(&["가", "나", if n <= 2 { if n == 1 { "1" } else { "2" } } else { "글" }, "다", "라", "마", "바"])).collect();
+        assert!(running_page_numbers(&few).is_empty());
     }
 
     // OCR 하지 않는 쪽은 보이는 · 숨긴 주석을 모두 넣는다

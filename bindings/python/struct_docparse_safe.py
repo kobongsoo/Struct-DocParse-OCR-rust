@@ -120,23 +120,27 @@ class SafeDocParser:
     #
     # -in: path  = 파일 경로
     # -in: title = 문서 제목(None 이면 확장자 뺀 파일 이름)
+    # -in: privacy = [bong][2026-12-31] SDP-003 개인정보 가리기 — True 또는 {"types": […], "keep_phones": […]} (None 이면 안 함)
     #
     # -out: 결과 사전(struct_docparse 의 것 그대로)
     # -out: error = 실패면 DocParseError
     #------------------------------------------------------------------
-    async def parse(self, path:str, title:str | None=None)->dict:
+    async def parse(self, path:str, title:str | None=None, privacy=None)->dict:
         assert path, f'path is empty'
         if title is None:
             title = os.path.splitext(os.path.basename(path))[0]
-        return await asyncio.to_thread(self._parse_sync, path, title)
+        return await asyncio.to_thread(self._parse_sync, path, title, privacy)
 
-    def _parse_sync(self, path:str, title:str)->dict:
+    def _parse_sync(self, path:str, title:str, privacy=None)->dict:
         chunk = None                                # 청킹 안 함 (토크나이저가 없으면 라이브러리가 청킹을 거절한다)
         if "chunk" in self.options:
             chunk = True
+        privacy_option:dict = {}                    # [bong][2026-12-31] SDP-003 켤 때만 넘긴다
+        if privacy is not None and privacy is not False:
+            privacy_option["privacy"] = privacy
         with self._lock:
             self.open()
-            return self._parser.parse(path, title=title, chunk=chunk, markdown=True)
+            return self._parser.parse(path, title=title, chunk=chunk, markdown=True, **privacy_option)
 
     #------------------------------------------------------------------
     # 글만 뽑기 — 별도 프로세스에서. 시간이 넘거나 이 작업이 취소되면 그 프로세스를 자식까지 끝낸다
@@ -144,13 +148,16 @@ class SafeDocParser:
     # -in: path          = 파일 경로
     # -in: timeout_sec   = 시간 상한(초)
     # -in: max_ocr_pages = 스캔 쪽을 글자 인식할 최대 쪽 수
+    # -in: privacy       = [bong][2026-12-31] SDP-003 개인정보 가리기 — 위 parse 와 같음
     #
     # -out: {"text": '# 제목…', "warnings": ['…']}
     # -out: error = 실패면 DocParseError, 시간이 넘으면 DocParseTimeout
     #------------------------------------------------------------------
-    async def read_text(self, path:str, timeout_sec:float, max_ocr_pages:int)->dict:
+    async def read_text(self, path:str, timeout_sec:float, max_ocr_pages:int, privacy=None)->dict:
         assert path, f'path is empty'
         request = {"lib_path": self.lib_path, "min_version": self.min_version, "path": path, "max_ocr_pages": max_ocr_pages}
+        if privacy is not None and privacy is not False:    # [bong][2026-12-31] SDP-003
+            request["privacy"] = privacy
         output = await self._run_worker(request=request, timeout_sec=timeout_sec)
         try:
             result = json.loads(output.decode("utf-8"))

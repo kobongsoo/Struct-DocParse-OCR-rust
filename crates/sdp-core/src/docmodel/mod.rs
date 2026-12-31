@@ -6,11 +6,13 @@
 //    3) 파서가 없거나 실패하면 기존 추출기 평문을 raw_text 로 담는다(legacy 폴백)
 //------------------------------------------------------------------
 
+pub mod article; // [bong][2026-12-31] SDP-002 조문 문서 제목(HWP · HWPX · DOC · DOCX)
 pub mod blocks;
 pub mod doc_bin;
 pub mod docx;
 pub mod html_md;
 pub mod markdown;
+pub mod hwp; // [bong][2026-12-31] SDP-001 HWP5 구조 읽기
 pub mod hwpx;
 pub mod ooxml;
 pub mod pdf;
@@ -43,6 +45,8 @@ fn parser_for(ext: &str) -> Option<(Parser, Option<&'static [u8]>)> {
         ".pptx" => (pptx::extract, Some(ZIP_MAGIC)),
         ".xlsx" | ".xlsm" => (xlsx::extract, Some(ZIP_MAGIC)),
         ".hwpx" => (hwpx::extract, Some(ZIP_MAGIC)),
+        // [bong][2026-12-31] SDP-001 HWP5 — hwp.structure 를 끄면 없는 것으로 보아 기존 평문 추출로 간다
+        ".hwp" if crate::config::cfg().hwp_structure => (hwp::extract, Some(OLE_MAGIC)),
         ".doc" => (doc_bin::extract, Some(OLE_MAGIC)),
         ".pdf" => (pdf::extract, Some(PDF_MAGIC)),
         ".html" | ".htm" => (html_md::extract_html, None),

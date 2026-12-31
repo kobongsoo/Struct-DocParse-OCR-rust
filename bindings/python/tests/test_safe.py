@@ -267,3 +267,22 @@ def test_real_library_gives_same_text_both_ways():
             assert parsed["markdown"] == read["text"] != ""
     asyncio.run(run())
     parser.close()
+
+
+#------------------------------------------------------------------
+# [bong][2026-12-31] SDP-003 개인정보 가리기 — 두 길(같은 프로세스 · 별도 프로세스)이 옵션을 넘기는지, 진짜 라이브러리로
+#------------------------------------------------------------------
+@pytest.mark.skipif(REAL_LIB == "", reason="STRUCT_DOCPARSE_LIB 없음")
+def test_real_privacy_option(tmp_path):
+    path = tmp_path / "연락망.txt"
+    path.write_text("담당자: 홍길동 (010-1234-5678)\n대표전화 02-1234-5000\n", encoding="utf-8")
+    parser = SafeDocParser(lib_path=REAL_LIB, min_version="0.7.0", options={"ocr": {"enabled": False}})
+    plain = asyncio.run(parser.parse(str(path)))
+    masked = asyncio.run(parser.parse(str(path), privacy=True))
+    text = asyncio.run(parser.read_text(str(path), timeout_sec=30, max_ocr_pages=1, privacy={"types": ["NAME"]}))["text"]
+    assert "홍길동" in plain["markdown"] and "privacy" not in plain
+    assert "홍길동" not in str(masked) and "010-1234-5678" not in str(masked) and "02-1234-5000" in masked["markdown"]
+    assert masked["privacy"]["counts"] == {"NAME": 1, "PHONE": 1}
+    assert "홍**" in text and "010-1234-5678" in text
+    with pytest.raises(DocParseError):
+        asyncio.run(parser.parse(str(path), privacy={"types": ["없는종류"]}))

@@ -88,6 +88,17 @@ pub fn options_from_json(j: &Value) -> Result<config::Options, (i32, String)> {
                     }
                 }
             }
+            // [bong][2026-12-31] SDP-001 HWP 구조 읽기(기본 켬) — 끄면 0.7.0 과 같은 평문
+            "hwp" => {
+                for (k2, v2) in obj(v, "hwp")? {
+                    match k2.as_str() {
+                        "structure" => o.hwp_structure = boolv(v2, "hwp.structure")?,
+                        _ => return Err((EINVAL, format!("모르는 옵션: hwp.{}", k2))),
+                    }
+                }
+            }
+            // [bong][2026-12-31] SDP-002 HWP · HWPX · DOC · DOCX 조문 제목(기본 켬)
+            "article_headings" => o.article_headings = boolv(v, "article_headings")?,
             // 본문 밖 글 읽기(기본 켬) — 끄면 0.1.x 와 같은 본문
             "extra_text" => o.extra_text = boolv(v, "extra_text")?,
             // 청킹 기본값(0.3.0~) — 켜는 것은 호출마다
@@ -347,7 +358,21 @@ pub fn set_option(key: &str, value: &Value) -> Result<(), (i32, String)> {
         config::set(o);
         return Ok(());
     }
-    // 묶음 없는 맨 위 옵션 — 지금은 extra_text 하나
+    // [bong][2026-12-31] SDP-002 조문 제목 — 묶음 없는 맨 위 옵션
+    if key == "article_headings" {
+        let mut o = (*cfg()).clone();
+        o.article_headings = boolv(value, "article_headings")?;
+        config::set(o);
+        return Ok(());
+    }
+    // [bong][2026-12-31] SDP-001 HWP 구조 읽기
+    if key == "hwp.structure" {
+        let mut o = (*cfg()).clone();
+        o.hwp_structure = boolv(value, "hwp.structure")?;
+        config::set(o);
+        return Ok(());
+    }
+    // 묶음 없는 맨 위 옵션 — 본문 밖 글
     if key == "extra_text" {
         let mut o = (*cfg()).clone();
         o.extra_text = boolv(value, "extra_text")?;
@@ -453,6 +478,9 @@ pub fn status() -> Value {
         },
         "pdfium": {"ok": pdf.is_ok(), "error": pdf.err()},
         "extra_text": c.extra_text,
+        // [bong][2026-12-31] SDP-001 · 002 · 003
+        "hwp": {"structure": c.hwp_structure}, "article_headings": c.article_headings,
+        "privacy_version": crate::privacy::PRIVACY_VERSION,
         // 청킹 기본값 · 읽어 둔 토크나이저(없으면 null)
         "chunk": {"defaults": c.chunk.to_json(), "tokenizer_path": c.chunk.tokenizer, "tokenizer_loaded": chunk::tokenizer_loaded()},
     })
@@ -513,6 +541,8 @@ pub struct CallOpts {
     pub chunk: Option<ChunkConf>,
     pub ocr_force: Option<ocr::fix::Force>,
     pub markdown: bool,
+    // [bong][2026-12-31] SDP-003 개인정보 가리기 — None 이면 하지 않는다(기본)
+    pub privacy: Option<crate::privacy::Conf>,
 }
 
 //------------------------------------------------------------------
@@ -574,6 +604,8 @@ pub fn call_opts_from_json(j: &Value) -> Result<CallOpts, (i32, String)> {
             "chunk" => c.chunk = resolve_chunk(v)?,
             // 문서 MD 글 붙이기(0.5.0~)
             "markdown" => c.markdown = boolv(v, "markdown")?,
+            // [bong][2026-12-31] SDP-003 개인정보 가리기 — true 또는 {"types": […], "keep_phones": […]}
+            "privacy" => c.privacy = crate::privacy::Conf::from_json(v).map_err(|e| (EINVAL, e))?,
             _ => return Err((EINVAL, format!("모르는 호출 옵션: {}", k))),
         }
     }
@@ -602,12 +634,16 @@ pub fn parse(path: &str, c: &CallOpts) -> ApiResult {
             return Err((EUNSUPPORTED, "그림 파일은 OCR 이 켜져 있어야 읽을 수 있습니다".to_string()));
         }
         let title = c.title.as_deref();
+        // [bong][2026-12-31] SDP-003 가리기를 켠 호출은 파서가 내는 패닉 글도 찍지 않는다(문서 글이 섞일 수 있다)
+        let _quiet = c.privacy.as_ref().map(|_| crate::privacy::Quiet::new());
         // 고른 쪽만 읽기 — 비슷한 문서 찾기용. OCR 은 하지 않는다
         if let Some(keep) = &c.keep_pages {
             let set: std::collections::HashSet<usize> = keep.iter().copied().collect();
             let f = move |i: usize, _n: usize| set.contains(&i);
-            let doc = docmodel::extract_document_keep(path, title, Some(&f)).map_err(|e| (EPARSE, e))?;
+            let mut doc = docmodel::extract_document_keep(path, title, Some(&f)).map_err(|e| (EPARSE, e))?;
+            let masked = mask_privacy(&mut doc, c)?;
             let mut out = doc_json(&doc, &ocr::DocOcr::default());
+            attach_privacy(&mut out, masked);
             if c.markdown {
                 attach_markdown(&mut out, &doc);
             }
@@ -628,7 +664,10 @@ pub fn parse(path: &str, c: &CallOpts) -> ApiResult {
             Some(f) => Some(force_ocr(path, &mut doc, &info, f)?),
             None => None,
         };
+        // [bong][2026-12-31] SDP-003 글이 모두 정해진 뒤, 결과를 만들기 전에 가린다 → JSON · MD · 청크가 저절로 맞는다
+        let masked = mask_privacy(&mut doc, c)?;
         let mut out = doc_json(&doc, &info);
+        attach_privacy(&mut out, masked);
         if let (Some(r), Some(o)) = (forced, out.get_mut("ocr").and_then(|x| x.as_object_mut())) {
             o.insert("forced".into(), r);
         }
@@ -642,6 +681,26 @@ pub fn parse(path: &str, c: &CallOpts) -> ApiResult {
         }
         Ok(out)
     })
+}
+
+//------------------------------------------------------------------
+// [bong][2026-12-31] SDP-003 가리기를 켠 호출이면 문서를 가린다
+//
+// -out: Ok(None) = 켜지 않음 / Ok(Some(요약))
+// -out: error = 검사하지 못하면 Err((EPARSE, 정한 말)) — 가리지 않은 글을 돌려주지 않는다
+//------------------------------------------------------------------
+fn mask_privacy(doc: &mut Document, c: &CallOpts) -> Result<Option<Value>, (i32, String)> {
+    match &c.privacy {
+        Some(conf) => crate::privacy::mask_document(doc, conf).map(Some).map_err(|e| (EPARSE, e)),
+        None => Ok(None),
+    }
+}
+
+// [bong][2026-12-31] SDP-003 요약을 결과에 붙인다 — 켜지 않은 호출의 결과에는 키가 생기지 않는다
+fn attach_privacy(out: &mut Value, summary: Option<Value>) {
+    if let (Some(summary), Some(map)) = (summary, out.as_object_mut()) {
+        map.insert("privacy".into(), summary);
+    }
 }
 
 //------------------------------------------------------------------

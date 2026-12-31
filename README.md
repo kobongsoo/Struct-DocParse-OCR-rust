@@ -6,8 +6,8 @@ SimpleRAG Rust 판의 `docmodel` · `ocr` · `pdfium` · 폴백 추출기를 로
 
 | 형식 | 경로 |
 |---|---|
-| docx · pptx · xlsx · hwpx · doc · pdf · html · md · ipynb | 블록(라벨 포함) |
-| hwp · ppt · xls · txt · csv 등 | 폴백 평문(`format: "legacy"`, `raw_text`) |
+| docx · pptx · xlsx · hwpx · **hwp** · doc · pdf · html · md · ipynb | 블록(라벨 포함). hwp 는 0.8.0 부터 — 그전 판과 HWP 3.x · 배포용 문서는 폴백 평문 |
+| ppt · xls · txt · csv 등 | 폴백 평문(`format: "legacy"`, `raw_text`) |
 | png · jpg · tif · bmp · 스캔 PDF 쪽 | OCR (켜고 끌 수 있음, 기본 켬) |
 
 ## 받기 — 빌드 없이 바로 쓰기
@@ -176,6 +176,20 @@ python3 scripts/package.py macos-arm64 target/release/libstruct_docparse.dylib <
 - 끄기: 열 때 `{"extra_text": false}` · 실행 중 `sdp_set_option(h, "extra_text", "false")` · `sdp.exe … --no-extra-text`(끄면 0.1.x 본문과 같다).
 - 옵션과 상관없이 고친 것: xlsx 셀 메모를 시트 관계로도 찾는다(openpyxl 이 저장한 `xl/comments/comment1.xml` 꼴).
 - 설계 · 사이냅 비교: `plan/본문밖글읽기_설계서_20261118.html`
+
+## HWP 구조 · 조문 제목 · 개인정보 가리기 (0.8.0, 블록 버전 12)
+
+[bong][2026-12-31] 0.7.0 에서 올리면 HWP · HWPX · DOC · DOCX · PDF 를 다시 색인한다(`blocks_version` 11 → 12). HWP 의 `format` 이 `legacy` 에서 `hwp` 로 바뀐다.
+
+| 기능 | 기본 | 켜고 끄기 | 설명서 |
+|---|---|---|---|
+| HWP 의 표 · 머리말 · 각주 · 개요를 블록으로 | 켬 | `{"hwp":{"structure":false}}` · `--no-hwp-structure` | [SDP-001](specs/SDP-001-hwp-structure/HWP구조읽기_사용설명서_20261231.md) |
+| HWP · HWPX · DOC · DOCX 의 `제N조(제목)` 을 제목으로 | 켬 | `{"article_headings":false}` · `--no-article-headings` | [SDP-002](specs/SDP-002-article-headings/조문인식_사용설명서_20261231.md) |
+| 전화 · 주민등록번호 등과 담당자 실명 가리기 | **끔** | 호출마다 `{"privacy":true}` · `--privacy` | [SDP-003](specs/SDP-003-privacy-mask/개인정보가리기_사용설명서_20261231.md) |
+
+- 앞의 두 가지를 끄면 0.7.0 과 같은 결과가 나온다. PDF 에 남던 쪽 번호를 `page_number` 로 돌린 것은 끄는 옵션이 없다.
+- 가리기는 모든 개인정보를 찾는다고 보장하지 않는다. `sdp_extract_text` · `sdp_ocr_file` · OCR 캐시에는 닿지 않는다.
+- 스펙과 측정 결과는 [specs/index.md](specs/index.md) 에서 찾는다.
 
 ## 블록 단위 청킹 (0.3.0)
 

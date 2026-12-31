@@ -17,6 +17,8 @@
 //         --no-arena (OCR 아레나 끔)  --page-cap a4|none (큰 쪽 · 그림 상한)  --image-cap (그림 파일에도 상한 — 기본 끔)
 //         --no-page-up (작은 쪽 확대 끔)  --no-orient (쪽 방향 보정 끔)  --orient-flip (뒤집힘(180°) 확인 켬 — 기본 끔)
 //         --no-extra-text (본문 밖 글 읽기 끔 — PDF 글상자 · 서식 칸 · docx 메모 · SmartArt 없이 0.1.x 와 같은 본문)
+//         --no-hwp-structure (HWP 를 0.7.0 처럼 평문으로)  --no-article-headings (HWP · HWPX · DOC · DOCX 조문 제목 끔)   [bong][2026-12-31]
+//   개인정보 가리기([bong][2026-12-31] SDP-003, parse · dump · chunk · md): --privacy  --privacy-types PHONE,EMAIL,NAME  --keep-phone 02-1234-5000 (여러 번)
 //------------------------------------------------------------------
 
 use std::ffi::{c_char, CStr, CString};
@@ -45,6 +47,9 @@ use struct_docparse as ffi;
 // -필드: no_orient       = 쪽 방향 보정 끔(이전과 같은 결과 — 비교용)
 // -필드: orient_flip     = 뒤집힘(180°) 확인 켬(라이브러리 기본은 끔)
 // -필드: no_extra_text   = 본문 밖 글 읽기 끔(0.1.x 결과와 비교할 때)
+// -필드: no_hwp_structure    = [bong][2026-12-31] HWP 구조 읽기 끔(SDP-001)
+// -필드: no_article_headings = [bong][2026-12-31] PDF 밖 형식의 조문 제목 끔(SDP-002)
+// -필드: privacy · privacy_types · keep_phones = [bong][2026-12-31] 개인정보 가리기 · 가릴 종류 · 남길 번호(SDP-003)
 // -필드: chunk           = parse · dump 결과에 청크도 붙인다(--chunk)
 // -필드: tokenizer       = tokenizer.json 경로(--tokenizer, 없으면 SDP_TOKENIZER)
 // -필드: chars           = 글자 수로 잰다(--chars)
@@ -72,6 +77,11 @@ struct Cli {
     no_orient: bool,
     orient_flip: bool,
     no_extra_text: bool,
+    no_hwp_structure: bool,
+    no_article_headings: bool,
+    privacy: bool,
+    privacy_types: Option<String>,
+    keep_phones: Vec<String>,
     chunk: bool,
     tokenizer: Option<String>,
     chars: bool,
@@ -117,6 +127,18 @@ fn parse_cli(v: Vec<String>) -> Cli {
             "--no-orient" => c.no_orient = true,
             "--orient-flip" => c.orient_flip = true,
             "--no-extra-text" => c.no_extra_text = true,
+            "--no-hwp-structure" => c.no_hwp_structure = true,       // [bong][2026-12-31] SDP-001
+            "--no-article-headings" => c.no_article_headings = true, // [bong][2026-12-31] SDP-002
+            // [bong][2026-12-31] SDP-003 — 종류나 남길 번호를 주면 가리기도 켠다
+            "--privacy" => c.privacy = true,
+            "--privacy-types" => {
+                c.privacy = true;
+                c.privacy_types = Some(val("--privacy-types"));
+            }
+            "--keep-phone" => {
+                c.privacy = true;
+                c.keep_phones.push(val("--keep-phone"));
+            }
             "--chunk" => c.chunk = true,
             "--tokenizer" => c.tokenizer = Some(val("--tokenizer")),
             "--chars" => c.chars = true,
@@ -197,6 +219,13 @@ fn open(c: &Cli) -> *mut ffi::SdpHandle {
     if c.no_extra_text {
         all["extra_text"] = json!(false);
     }
+    // [bong][2026-12-31] SDP-001 HWP 구조 · SDP-002 조문 제목 — 줄 때만 끈다(0.7.0 결과와 비교할 때)
+    if c.no_hwp_structure {
+        all["hwp"] = json!({"structure": false});
+    }
+    if c.no_article_headings {
+        all["article_headings"] = json!(false);
+    }
     // 청킹 기본값 — 준 것만 넣는다(나머지는 라이브러리 기본값 = SimpleRAG 기본값)
     let mut ch = serde_json::Map::new();
     if let Some(t) = c.tokenizer.clone().or_else(|| std::env::var("SDP_TOKENIZER").ok().filter(|s| !s.is_empty())) {
@@ -257,13 +286,32 @@ fn take(rc: i32, p: *mut c_char) -> Result<Value, (i32, String)> {
     serde_json::from_str(&s).map_err(|e| (-1, e.to_string()))
 }
 
+//------------------------------------------------------------------
+// [bong][2026-12-31] SDP-003 명령줄 → 호출 옵션 privacy. 켜지 않았으면 None(키를 넣지 않는다)
+//------------------------------------------------------------------
+fn privacy_json(c: &Cli) -> Option<Value> {
+    if !c.privacy {
+        return None;
+    }
+    let mut options = serde_json::Map::new();
+    if let Some(types) = &c.privacy_types {
+        let list: Vec<&str> = types.split(',').map(|t| t.trim()).filter(|t| !t.is_empty()).collect();
+        options.insert("types".into(), json!(list));
+    }
+    if !c.keep_phones.is_empty() {
+        options.insert("keep_phones".into(), json!(c.keep_phones));
+    }
+    Some(Value::Object(options))
+}
+
 // 문서 하나 파싱
-fn parse_one(h: *mut ffi::SdpHandle, path: &str) -> Result<Value, (i32, String)> {
-    parse_with(h, path, false, false)
+fn parse_one(h: *mut ffi::SdpHandle, path: &str, privacy: Option<Value>) -> Result<Value, (i32, String)> {
+    parse_with(h, path, false, false, privacy)
 }
 
 // 문서 하나 파싱 — chunk 면 호출 옵션 {"chunk":true} 로 청크까지, markdown 이면 {"markdown":true} 로 문서 MD 도
-fn parse_with(h: *mut ffi::SdpHandle, path: &str, chunk: bool, markdown: bool) -> Result<Value, (i32, String)> {
+// [bong][2026-12-31] SDP-003 privacy 가 있으면 {"privacy": …} 로 개인정보를 가린다
+fn parse_with(h: *mut ffi::SdpHandle, path: &str, chunk: bool, markdown: bool, privacy: Option<Value>) -> Result<Value, (i32, String)> {
     let p = CString::new(path).unwrap();
     let mut call = serde_json::Map::new();
     if chunk {
@@ -271,6 +319,9 @@ fn parse_with(h: *mut ffi::SdpHandle, path: &str, chunk: bool, markdown: bool) -
     }
     if markdown {
         call.insert("markdown".into(), json!(true));
+    }
+    if let Some(options) = privacy {
+        call.insert("privacy".into(), options);
     }
     let call = (!call.is_empty()).then(|| CString::new(Value::Object(call).to_string()).unwrap());
     let mut out: *mut c_char = std::ptr::null_mut();
@@ -299,7 +350,7 @@ fn cmd_chunk(c: &Cli) -> i32 {
     let t_all = std::time::Instant::now();
     for (i, p) in paths.iter().enumerate() {
         let t0 = std::time::Instant::now();
-        match parse_with(h, p, true, false) {
+        match parse_with(h, p, true, false, privacy_json(c)) {
             Ok(v) => {
                 let chunks = v["chunks"].clone();
                 let n = chunks.as_array().map_or(0, |a| a.len());
@@ -373,7 +424,7 @@ fn cmd_dump(c: &Cli) -> i32 {
         std::fs::create_dir_all(&d).ok();
         let t0 = std::time::Instant::now();
         // --chunk 면 블록 JSON 에 청크도 함께
-        let r = parse_with(h, p, c.chunk, false);
+        let r = parse_with(h, p, c.chunk, false, privacy_json(c));
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         match r {
             Ok(v) => {
@@ -505,7 +556,7 @@ fn cmd_ocr(c: &Cli) -> i32 {
     let paths = if target.to_lowercase().ends_with(".txt") { read_list(&target) } else { vec![target] };
     let mut failed = 0;
     for p in &paths {
-        let pending = match parse_one(h, p) {
+        let pending = match parse_one(h, p, None) {
             Ok(v) => v.pointer("/ocr/pending").cloned().unwrap_or(json!([])),
             Err(_) => continue,
         };
@@ -586,7 +637,7 @@ fn cmd_parse(c: &Cli) -> i32 {
         None => {
             let h = open(c);
             // --chunk 면 청크도 함께
-            let r = parse_with(h, &path, c.chunk, c.md);
+            let r = parse_with(h, &path, c.chunk, c.md, privacy_json(c));
             unsafe { ffi::sdp_close(h) };
             r
         }
@@ -630,7 +681,7 @@ fn parse_pages(c: &Cli, path: &str, sel: &str) -> Result<Value, (i32, String)> {
     // 캐시만 보고 남은 쪽을 알려 주는 모드로 연다 — 고르지 않은 쪽을 OCR 하지 않게
     let h = open(&Cli { mode: Some("deferred".into()), ..c.clone() });
     let r = (|| {
-        let first = parse_one(h, path)?;
+        let first = parse_one(h, path, None)?;
         let pending: Vec<usize> = first.pointer("/ocr/pending").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         let done: Vec<usize> = first.pointer("/ocr/done").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         // 고른 쪽 중 OCR 대상이 아닌 쪽 — 글자층이 있는 쪽이거나 max_pages 상한 밖(조용히 넘어가지 않게 알린다)
@@ -647,7 +698,7 @@ fn parse_pages(c: &Cli, path: &str, sel: &str) -> Result<Value, (i32, String)> {
             let rc = unsafe { ffi::sdp_ocr_pages(h, cp.as_ptr(), pj.as_ptr(), Some(on_progress), std::ptr::null_mut(), &mut out) };
             take(rc, out)?;
         }
-        let mut v = parse_one(h, path)?;
+        let mut v = parse_one(h, path, None)?;
         // 고른 쪽 블록만 — 쪽 번호가 없는 블록(문서 전체 정보)은 남긴다
         if let Some(bl) = v.get_mut("blocks").and_then(|b| b.as_array_mut()) {
             bl.retain(|b| b.get("page").and_then(|p| p.as_u64()).map_or(true, |p| want.contains(&(p as usize))));
@@ -669,7 +720,7 @@ fn parse_pages(c: &Cli, path: &str, sel: &str) -> Result<Value, (i32, String)> {
 fn cmd_md(c: &Cli) -> i32 {
     let Some(path) = c.args.first().cloned() else { die("사용법: sdp md <파일> [--out <파일.md>] [옵션]") };
     let h = open(c);
-    let r = parse_with(h, &path, false, true);
+    let r = parse_with(h, &path, false, true, privacy_json(c));
     unsafe { ffi::sdp_close(h) };
     match r {
         Ok(v) => {

@@ -75,7 +75,11 @@ def read_file(request:dict)->dict:
     # 3) 파싱 (제목 = 확장자 뺀 파일 이름)
     title = os.path.splitext(os.path.basename(request["path"]))[0]
     try:
-        parsed = parser.parse(request["path"], title=title, markdown=True)
+        # [bong][2026-12-31] SDP-003 개인정보 가리기 — 요청에 있을 때만 넘긴다
+        privacy_option:dict = {}
+        if "privacy" in request:
+            privacy_option["privacy"] = request["privacy"]
+        parsed = parser.parse(request["path"], title=title, markdown=True, **privacy_option)
     except binding.DocParseError as e:
         return {"ok": False, "code": e.code, "msg": e.msg}
     warnings = [str(warning) for warning in parsed.get("warnings") or []]   # 경고를 글자로

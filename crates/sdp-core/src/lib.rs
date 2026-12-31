@@ -15,6 +15,7 @@ pub mod legacy;
 pub mod log;
 pub mod ocr;
 pub mod pdfium;
+pub mod privacy; // [bong][2026-12-31] SDP-003 개인정보 가리기
 pub mod pyutil;
 pub mod session;
 pub mod structure;
